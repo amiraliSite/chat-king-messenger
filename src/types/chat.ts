@@ -1,0 +1,118 @@
+export type AppLang = 'fa' | 'en';
+export type AppTheme = 'dark' | 'light';
+export type AccentTheme = 'gold' | 'sapphire' | 'emerald' | 'ruby';
+export type MainTab = 'chats' | 'calls' | 'people' | 'settings';
+export type RelayMode = 'cloud' | 'nextjs';
+export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'offline';
+
+export interface UserProfile {
+  id: string;
+  displayName: string;
+  bio: string;
+  avatarDataUrl: string;
+  passwordHash: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PresenceInfo {
+  id: string;
+  online: boolean;
+  lastSeen: number;
+}
+
+export type MessageKind = 'text' | 'voice' | 'image';
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'seen';
+
+export interface ChatMessage {
+  id: string;
+  fromId: string;
+  toId: string;
+  kind: MessageKind;
+  text: string;
+  mediaDataUrl?: string;
+  voiceDurationSec?: number;
+  replyToId?: string;
+  replyPreview?: string;
+  reactions?: Record<string, string>;
+  timestamp: number;
+  status: MessageStatus;
+}
+
+export interface CallRecord {
+  id: string;
+  peerId: string;
+  peerName: string;
+  peerAvatar: string;
+  direction: 'outgoing' | 'incoming';
+  outcome: 'answered' | 'missed' | 'declined';
+  durationSec: number;
+  timestamp: number;
+}
+
+export type CallPhase = 'idle' | 'calling' | 'ringing' | 'connected' | 'ended';
+
+export interface ActiveCallState {
+  callId: string;
+  peerId: string;
+  peerName: string;
+  peerAvatar: string;
+  direction: 'outgoing' | 'incoming';
+  phase: CallPhase;
+  startedAt: number | null;
+  durationSec: number;
+  muted: boolean;
+  speakerBoost: boolean;
+  errorMsg: string;
+  spectrum: number[];
+}
+
+export interface UserSettings {
+  theme: AppTheme;
+  accent: AccentTheme;
+  lang: AppLang;
+  soundEnabled: boolean;
+  vibrationEnabled: boolean;
+  relayMode: RelayMode;
+  customServerUrl: string;
+}
+
+export interface RTCSignalPacket {
+  kind: 'offer' | 'answer' | 'ice' | 'hangup' | 'reject';
+  callId: string;
+  fromId: string;
+  toId: string;
+  fromName?: string;
+  fromAvatar?: string;
+  sdp?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+  reason?: string;
+  timestamp: number;
+}
+
+export type InboxWirePacket =
+  | {
+      type: 'message';
+      message: ChatMessage;
+      senderProfile?: UserProfile;
+    }
+  | {
+      type: 'ack';
+      messageIds: string[];
+      fromId: string;
+      toId: string;
+      status: 'delivered' | 'seen';
+    }
+  | {
+      type: 'typing';
+      fromId: string;
+      toId: string;
+      isTyping: boolean;
+    }
+  | {
+      type: 'reaction';
+      messageId: string;
+      fromId: string;
+      toId: string;
+      emoji: string;
+    };

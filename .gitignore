@@ -1,0 +1,8 @@
+node_modules
+dist
+nextjs-relay/node_modules
+nextjs-relay/.next
+android
+ios
+*.apk
+.DS_Store
