@@ -1,5 +1,6 @@
 import mqtt, { type MqttClient } from 'mqtt';
 import type {
+  AuditEntry,
   ConnectionState,
   InboxWirePacket,
   PresenceInfo,
@@ -20,6 +21,7 @@ export interface RealtimeListeners {
   onPresenceUpdate?: (presence: PresenceInfo) => void;
   onInboxPacket?: (packet: InboxWirePacket) => void;
   onRTCSignal?: (signal: RTCSignalPacket) => void;
+  onAuditEntry?: (entry: AuditEntry) => void;
 }
 
 export class ChatKingRealtime {
@@ -34,17 +36,26 @@ export class ChatKingRealtime {
   private listeners: RealtimeListeners = {};
   private outboxQueue: Array<{ topic: string; payload: string; retain?: boolean }> = [];
   private disposed = false;
+  private auditSubscribed = false;
 
   public setListeners(listeners: RealtimeListeners) {
     this.listeners = listeners;
   }
 
-  public connect(userId: string, mode: RelayMode = 'cloud', customUrl = '') {
+  public subscribeAuditFeed() {
+    this.auditSubscribed = true;
+    if (this.mqttClient && this.mqttClient.connected) {
+      this.mqttClient.subscribe(`${NAMESPACE}/audit_v1/+`, { qos: 1 });
+    }
+  }
+
+  public connect(userId: string, mode: RelayMode = 'cloud', customUrl = '', includeAudit = false) {
     this.disconnect();
     this.disposed = false;
     this.currentUserId = userId;
     this.mode = mode;
     this.customUrl = customUrl.trim();
+    if (includeAudit) this.auditSubscribed = true;
 
     if (mode === 'nextjs' && this.customUrl) {
       this.connectCustomWS(this.customUrl);
@@ -88,6 +99,9 @@ export class ChatKingRealtime {
       this.listeners.onConnectionChange?.('connected', brokerUrl);
       client.subscribe(`${NAMESPACE}/users/+`, { qos: 1 });
       client.subscribe(`${NAMESPACE}/presence/+`, { qos: 0 });
+      if (this.auditSubscribed) {
+        client.subscribe(`${NAMESPACE}/audit_v1/+`, { qos: 1 });
+      }
       if (this.currentUserId) {
         client.subscribe(`${NAMESPACE}/inbox/${this.currentUserId}`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/rtc/${this.currentUserId}`, { qos: 1 });
@@ -122,6 +136,8 @@ export class ChatKingRealtime {
           if (data && data.id) this.listeners.onUserDirectoryUpdate?.(data as UserProfile);
         } else if (topic.startsWith(`${NAMESPACE}/presence/`)) {
           if (data && data.id) this.listeners.onPresenceUpdate?.(data as PresenceInfo);
+        } else if (topic.startsWith(`${NAMESPACE}/audit_v1/`)) {
+          if (data && data.eventId) this.listeners.onAuditEntry?.(data as AuditEntry);
         } else if (topic === `${NAMESPACE}/inbox/${this.currentUserId}`) {
           this.listeners.onInboxPacket?.(data as InboxWirePacket);
         } else if (topic === `${NAMESPACE}/rtc/${this.currentUserId}`) {
@@ -153,6 +169,7 @@ export class ChatKingRealtime {
           const msg = JSON.parse(String(event.data));
           if (msg.channel === 'user') this.listeners.onUserDirectoryUpdate?.(msg.payload);
           if (msg.channel === 'presence') this.listeners.onPresenceUpdate?.(msg.payload);
+          if (msg.channel === 'audit') this.listeners.onAuditEntry?.(msg.payload);
           if (msg.channel === 'inbox') this.listeners.onInboxPacket?.(msg.payload);
           if (msg.channel === 'rtc') this.listeners.onRTCSignal?.(msg.payload);
         } catch {
@@ -226,6 +243,10 @@ export class ChatKingRealtime {
       { id: this.currentUserId, online, lastSeen: Date.now() },
       true
     );
+  }
+
+  public publishAuditEntry(entry: AuditEntry) {
+    this.publish(`${NAMESPACE}/audit_v1/${entry.eventId}`, entry, true);
   }
 
   public sendInboxPacket(targetUserId: string, packet: InboxWirePacket) {

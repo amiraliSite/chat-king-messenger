@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Crown, MessageCircle, Phone, Settings, Users, Smartphone, X } from 'lucide-vue-next';
+import AdminVault from './components/AdminVault.vue';
 import AuthScreen from './components/AuthScreen.vue';
 import AvatarBadge from './components/AvatarBadge.vue';
 import ChatListPane, { type ConversationSummary } from './components/ChatListPane.vue';
@@ -13,9 +14,17 @@ import { usePWAInstall } from './composables/usePWAInstall';
 import { playUiTone } from './services/crypto';
 import { COPY } from './services/i18n';
 import { ChatKingRealtime } from './services/realtime';
+import {
+  detectDeviceSummary,
+  ejectToPublicRoot,
+  isSecretAdminHash,
+  isVaultLockedOut,
+} from './services/security';
 import { VoiceCallEngine } from './services/webrtc';
 import type {
   ActiveCallState,
+  AuditEntry,
+  AuditEventType,
   CallRecord,
   ChatMessage,
   ConnectionState,
@@ -28,6 +37,7 @@ import type {
 
 const SETTINGS_KEY = 'ck_settings_v1';
 const SESSION_KEY = 'ck_session_user_id';
+const AUDIT_KEY = 'ck_audit_log_v1';
 
 const defaultSettings: UserSettings = {
   theme: 'dark',
@@ -49,10 +59,21 @@ function loadSettings(): UserSettings {
   return { ...defaultSettings };
 }
 
+function loadAuditLog(): AuditEntry[] {
+  try {
+    const raw = localStorage.getItem(AUDIT_KEY);
+    if (raw) return JSON.parse(raw) as AuditEntry[];
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
 const settings = ref<UserSettings>(loadSettings());
 const currentUser = ref<UserProfile | null>(null);
 const activeTab = ref<MainTab>('chats');
 const activePeerId = ref<string | null>(null);
+const isAdminVaultRoute = ref(false);
 
 const directory = ref<Record<string, UserProfile>>({});
 const presenceMap = ref<Record<string, PresenceInfo>>({});
@@ -60,6 +81,7 @@ const typingMap = ref<Record<string, boolean>>({});
 const chatsMap = ref<Record<string, ChatMessage[]>>({});
 const unreadMap = ref<Record<string, number>>({});
 const callsLog = ref<CallRecord[]>([]);
+const auditEntries = ref<AuditEntry[]>(loadAuditLog());
 
 const connectionState = ref<ConnectionState>('connecting');
 const connectedEndpoint = ref('');
@@ -109,6 +131,46 @@ watch(
   },
   { deep: true, immediate: true }
 );
+
+function saveAuditEntry(entry: AuditEntry) {
+  if (!auditEntries.value.some((e) => e.eventId === entry.eventId)) {
+    auditEntries.value = [entry, ...auditEntries.value].slice(0, 500);
+    try {
+      localStorage.setItem(AUDIT_KEY, JSON.stringify(auditEntries.value));
+    } catch {
+      // ignore quota
+    }
+  }
+}
+
+function recordClientTelemetry(type: AuditEventType, userId = '', displayName = '') {
+  const entry: AuditEntry = {
+    eventId: `${Date.now()}_${type}_${Math.random().toString(36).slice(2, 7)}`,
+    type,
+    userId,
+    displayName,
+    device: detectDeviceSummary(),
+    screen: `${window.innerWidth}x${window.innerHeight}`,
+    timestamp: Date.now(),
+  };
+  saveAuditEntry(entry);
+  realtime.publishAuditEntry(entry);
+}
+
+async function checkSecretRoute() {
+  const matched = await isSecretAdminHash(window.location.hash);
+  if (matched) {
+    if (isVaultLockedOut()) {
+      ejectToPublicRoot();
+      isAdminVaultRoute.value = false;
+      return;
+    }
+    isAdminVaultRoute.value = true;
+    realtime.subscribeAuditFeed();
+  } else {
+    isAdminVaultRoute.value = false;
+  }
+}
 
 function accountStorageKey(suffix: string): string {
   return `ck_acc_${currentUser.value?.id || 'guest'}_${suffix}`;
@@ -162,6 +224,9 @@ function setupRealtime(userId: string) {
     },
     onPresenceUpdate(presence) {
       presenceMap.value = { ...presenceMap.value, [presence.id]: presence };
+    },
+    onAuditEntry(entry) {
+      saveAuditEntry(entry);
     },
     onInboxPacket(packet) {
       if (!currentUser.value) return;
@@ -235,10 +300,10 @@ function setupRealtime(userId: string) {
     },
   });
 
-  realtime.connect(userId, settings.value.relayMode, settings.value.customServerUrl);
+  realtime.connect(userId, settings.value.relayMode, settings.value.customServerUrl, isAdminVaultRoute.value);
 }
 
-function handleAuthenticated(profile: UserProfile, _isNew: boolean) {
+function handleAuthenticated(profile: UserProfile, isNew: boolean, recordAudit = true) {
   currentUser.value = profile;
   directory.value = { ...directory.value, [profile.id]: profile };
   localStorage.setItem(SESSION_KEY, profile.id);
@@ -246,6 +311,9 @@ function handleAuthenticated(profile: UserProfile, _isNew: boolean) {
   loadAccountData(profile.id);
   setupRealtime(profile.id);
   realtime.publishUserProfile(profile);
+  if (recordAudit) {
+    recordClientTelemetry(isNew ? 'register' : 'login', profile.id, profile.displayName);
+  }
   activeTab.value = 'chats';
 }
 
@@ -284,7 +352,6 @@ async function handleInstallApp() {
   }
 }
 
-// Conversations computation
 const conversations = computed<ConversationSummary[]>(() => {
   if (!currentUser.value) return [];
   const entries = Object.keys(chatsMap.value).map((peerId) => {
@@ -411,7 +478,6 @@ function handleDeleteMessage(messageId: string) {
   persistChats();
 }
 
-// WebRTC Voice Call orchestration
 function wireVoiceEngine(targetPeerId: string, callId: string) {
   voiceEngine.onIceCandidate = (candidate) => {
     if (!currentUser.value) return;
@@ -646,20 +712,33 @@ function toggleCallSpeaker() {
   voiceEngine.setSpeakerBoost(callState.value.speakerBoost);
 }
 
-onMounted(() => {
+onMounted(async () => {
+  window.addEventListener('hashchange', checkSecretRoute);
+  await checkSecretRoute();
+
   const savedId = localStorage.getItem(SESSION_KEY);
   if (savedId) {
     const rawProfile = localStorage.getItem(`ck_profile_${savedId}`);
     if (rawProfile) {
       const profile = JSON.parse(rawProfile) as UserProfile;
-      handleAuthenticated(profile, false);
+      handleAuthenticated(profile, false, false);
+      if (!isAdminVaultRoute.value && !sessionStorage.getItem('ck_visit_logged')) {
+        sessionStorage.setItem('ck_visit_logged', '1');
+        recordClientTelemetry('visit', profile.id, profile.displayName);
+      }
       return;
     }
   }
+
   setupRealtime('');
+  if (!isAdminVaultRoute.value && !sessionStorage.getItem('ck_visit_logged')) {
+    sessionStorage.setItem('ck_visit_logged', '1');
+    recordClientTelemetry('visit', '', 'بازدیدکننده مهمان');
+  }
 });
 
 onUnmounted(() => {
+  window.removeEventListener('hashchange', checkSecretRoute);
   realtime.disconnect();
   voiceEngine.cleanup();
   if (callDurationTimer) window.clearInterval(callDurationTimer);
@@ -667,334 +746,346 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <!-- Offline status strip -->
-  <div
-    v-if="!isNetworkOnline"
-    class="bg-amber-500 text-slate-950 text-xs font-bold text-center py-1 px-3"
-  >
-    {{ settings.lang === 'fa' ? 'حالت آفلاین — پیام‌ها پس از اتصال دوباره ارسال می‌شوند' : 'Offline Mode — Messages queued until reconnected' }}
-  </div>
-
-  <!-- Auth View -->
-  <AuthScreen
-    v-if="!currentUser"
-    :lang="settings.lang"
-    :theme="settings.theme"
-    :connection-state="connectionState"
+  <!-- Secret Sovereign Admin Vault (Hidden Hash Route Only) -->
+  <AdminVault
+    v-if="isAdminVaultRoute"
+    :audit-entries="auditEntries"
     :directory="directory"
-    :can-install="!!canPromptInstall"
-    :is-installed="isInstalled"
-    @authenticated="handleAuthenticated"
-    @toggle-lang="settings.lang = settings.lang === 'fa' ? 'en' : 'fa'"
-    @toggle-theme="settings.theme = settings.theme === 'dark' ? 'light' : 'dark'"
-    @install-app="handleInstallApp"
+    :presence-map="presenceMap"
+    @record-audit="(entry) => { saveAuditEntry(entry); realtime.publishAuditEntry(entry); }"
+    @exit-vault="isAdminVaultRoute = false"
   />
 
-  <!-- Main Responsive Messenger Shell -->
-  <div
-    v-else
-    class="h-screen flex flex-col bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 overflow-hidden"
-  >
-    <!-- Mobile Compact Sticky Header (52px) when NOT inside an open mobile chat -->
-    <header
-      v-if="!(activeTab === 'chats' && activePeerId)"
-      class="md:hidden shrink-0 h-13 px-4 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 pt-safe"
+  <template v-else>
+    <!-- Offline status strip -->
+    <div
+      v-if="!isNetworkOnline"
+      class="bg-amber-500 text-slate-950 text-xs font-bold text-center py-1 px-3"
     >
-      <div class="flex items-center gap-2.5 min-w-0">
-        <div class="w-8 h-8 rounded-xl accent-bg flex items-center justify-center shrink-0">
-          <Crown class="w-4 h-4" />
-        </div>
-        <span class="text-base font-extrabold truncate">{{ t.brand }}</span>
-      </div>
+      {{ settings.lang === 'fa' ? 'حالت آفلاین — پیام‌ها پس از اتصال دوباره ارسال می‌شوند' : 'Offline Mode — Messages queued until reconnected' }}
+    </div>
 
-      <div class="flex items-center gap-2 shrink-0">
-        <button
-          v-if="!isInstalled"
-          type="button"
-          @click="handleInstallApp"
-          class="min-h-[36px] px-2.5 rounded-xl accent-soft-bg accent-text text-[11px] font-bold flex items-center gap-1"
-        >
-          <Smartphone class="w-3.5 h-3.5" />
-          <span>{{ settings.lang === 'fa' ? 'نصب' : 'Install' }}</span>
-        </button>
-        <button type="button" @click="activeTab = 'settings'" class="rounded-full">
-          <AvatarBadge
-            :name="currentUser.displayName"
-            :avatar="currentUser.avatarDataUrl"
-            size="sm"
-            :show-presence="true"
-            :online="connectionState === 'connected'"
-          />
-        </button>
-      </div>
-    </header>
+    <!-- Auth View -->
+    <AuthScreen
+      v-if="!currentUser"
+      :lang="settings.lang"
+      :theme="settings.theme"
+      :connection-state="connectionState"
+      :directory="directory"
+      :can-install="!!canPromptInstall"
+      :is-installed="isInstalled"
+      @authenticated="(p, isNew) => handleAuthenticated(p, isNew, true)"
+      @toggle-lang="settings.lang = settings.lang === 'fa' ? 'en' : 'fa'"
+      @toggle-theme="settings.theme = settings.theme === 'dark' ? 'light' : 'dark'"
+      @install-app="handleInstallApp"
+    />
 
-    <!-- Desktop Split Pane + Mobile Body -->
-    <div class="flex-1 flex min-h-0 overflow-hidden">
-      <!-- Desktop Navigation Rail -->
-      <aside class="hidden md:flex w-20 shrink-0 flex-col items-center justify-between py-4 bg-white dark:bg-[#101622] border-e border-slate-200 dark:border-slate-800">
-        <div class="flex flex-col items-center gap-5">
-          <div class="w-11 h-11 rounded-2xl accent-bg flex items-center justify-center shadow-sm">
-            <Crown class="w-6 h-6" />
+    <!-- Main Responsive Messenger Shell -->
+    <div
+      v-else
+      class="h-screen flex flex-col bg-slate-50 dark:bg-[#080C14] text-slate-900 dark:text-slate-100 overflow-hidden"
+    >
+      <!-- Mobile Compact Sticky Header (52px) when NOT inside an open mobile chat -->
+      <header
+        v-if="!(activeTab === 'chats' && activePeerId)"
+        class="md:hidden shrink-0 h-13 px-4 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-xl border-b border-slate-200 dark:border-white/[0.08] flex items-center justify-between gap-3 pt-safe"
+      >
+        <div class="flex items-center gap-2.5 min-w-0">
+          <div class="w-8 h-8 rounded-xl accent-bg flex items-center justify-center shrink-0 shadow-sm shadow-amber-500/20">
+            <Crown class="w-4 h-4" />
           </div>
-
-          <nav class="flex flex-col items-center gap-2">
-            <button
-              type="button"
-              @click="activeTab = 'chats'"
-              class="relative w-12 h-12 rounded-2xl flex items-center justify-center transition"
-              :class="activeTab === 'chats' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
-              :aria-label="t.tabChats"
-            >
-              <MessageCircle class="w-5 h-5" />
-              <span
-                v-if="totalUnread > 0"
-                class="absolute top-1.5 end-1.5 min-w-[18px] h-[18px] px-1 rounded-full accent-bg text-[10px] font-bold flex items-center justify-center"
-              >
-                {{ totalUnread }}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              @click="activeTab = 'calls'"
-              class="w-12 h-12 rounded-2xl flex items-center justify-center transition"
-              :class="activeTab === 'calls' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
-              :aria-label="t.tabCalls"
-            >
-              <Phone class="w-5 h-5" />
-            </button>
-
-            <button
-              type="button"
-              @click="activeTab = 'people'"
-              class="w-12 h-12 rounded-2xl flex items-center justify-center transition"
-              :class="activeTab === 'people' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
-              :aria-label="t.tabPeople"
-            >
-              <Users class="w-5 h-5" />
-            </button>
-
-            <button
-              type="button"
-              @click="activeTab = 'settings'"
-              class="w-12 h-12 rounded-2xl flex items-center justify-center transition"
-              :class="activeTab === 'settings' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
-              :aria-label="t.tabSettings"
-            >
-              <Settings class="w-5 h-5" />
-            </button>
-          </nav>
+          <span class="text-base font-extrabold truncate">{{ t.brand }}</span>
         </div>
 
-        <div class="flex flex-col items-center gap-3">
+        <div class="flex items-center gap-2 shrink-0">
           <button
             v-if="!isInstalled"
             type="button"
             @click="handleInstallApp"
-            class="w-11 h-11 rounded-2xl accent-soft-bg accent-text flex items-center justify-center hover:opacity-90"
-            :aria-label="t.installAppBtn"
+            class="min-h-[36px] px-2.5 rounded-xl accent-soft-bg accent-text text-[11px] font-bold flex items-center gap-1"
           >
-            <Smartphone class="w-5 h-5" />
+            <Smartphone class="w-3.5 h-3.5" />
+            <span>{{ settings.lang === 'fa' ? 'نصب' : 'Install' }}</span>
           </button>
           <button type="button" @click="activeTab = 'settings'" class="rounded-full">
             <AvatarBadge
               :name="currentUser.displayName"
               :avatar="currentUser.avatarDataUrl"
-              size="md"
+              size="sm"
               :show-presence="true"
               :online="connectionState === 'connected'"
             />
           </button>
         </div>
-      </aside>
+      </header>
 
-      <!-- Desktop Sidebar List OR Active Mobile Tab -->
-      <aside
-        v-if="activeTab === 'chats'"
-        class="w-full md:w-80 lg:w-96 shrink-0 bg-white dark:bg-[#131A26] border-e border-slate-200 dark:border-slate-800 flex-col"
-        :class="activePeerId ? 'hidden md:flex' : 'flex'"
-      >
-        <div class="hidden md:flex items-center justify-between px-4 h-14 border-b border-slate-200 dark:border-slate-800">
-          <h1 class="text-base font-extrabold">{{ t.brand }} · {{ t.tabChats }}</h1>
-          <span class="text-[11px] font-semibold text-slate-400 flex items-center gap-1.5">
-            <span
-              class="w-2 h-2 rounded-full"
-              :class="connectionState === 'connected' ? 'bg-emerald-500' : 'bg-amber-500'"
-            />
-            <span>{{ connectionState === 'connected' ? t.online : '...' }}</span>
-          </span>
-        </div>
+      <!-- Desktop Split Pane + Mobile Body -->
+      <div class="flex-1 flex min-h-0 overflow-hidden">
+        <!-- Desktop Navigation Rail -->
+        <aside class="hidden md:flex w-20 shrink-0 flex-col items-center justify-between py-4 bg-white dark:bg-[#0C121E] border-e border-slate-200 dark:border-white/[0.08]">
+          <div class="flex flex-col items-center gap-5">
+            <div class="w-11 h-11 rounded-2xl accent-bg flex items-center justify-center shadow-lg shadow-amber-500/15">
+              <Crown class="w-6 h-6" />
+            </div>
 
-        <ChatListPane
-          :lang="settings.lang"
-          :current-user="currentUser"
-          :conversations="conversations"
-          :active-peer-id="activePeerId"
-          :presence-map="presenceMap"
-          :typing-map="typingMap"
-          :directory="directory"
-          @select-peer="openChatWithPeer"
-          @open-direct-id="openChatWithPeer"
-        />
-      </aside>
+            <nav class="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                @click="activeTab = 'chats'"
+                class="relative w-12 h-12 rounded-2xl flex items-center justify-center transition"
+                :class="activeTab === 'chats' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
+                :aria-label="t.tabChats"
+              >
+                <MessageCircle class="w-5 h-5" />
+                <span
+                  v-if="totalUnread > 0"
+                  class="absolute top-1.5 end-1.5 min-w-[18px] h-[18px] px-1 rounded-full accent-bg text-[10px] font-bold flex items-center justify-center"
+                >
+                  {{ totalUnread }}
+                </span>
+              </button>
 
-      <!-- Main Stage -->
-      <main
-        class="flex-1 min-w-0 h-full overflow-hidden"
-        :class="activeTab === 'chats' && !activePeerId ? 'hidden md:flex md:flex-col' : 'flex flex-col'"
-      >
-        <template v-if="activeTab === 'chats'">
-          <ChatRoomPane
-            v-if="activePeerId"
+              <button
+                type="button"
+                @click="activeTab = 'calls'"
+                class="w-12 h-12 rounded-2xl flex items-center justify-center transition"
+                :class="activeTab === 'calls' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
+                :aria-label="t.tabCalls"
+              >
+                <Phone class="w-5 h-5" />
+              </button>
+
+              <button
+                type="button"
+                @click="activeTab = 'people'"
+                class="w-12 h-12 rounded-2xl flex items-center justify-center transition"
+                :class="activeTab === 'people' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
+                :aria-label="t.tabPeople"
+              >
+                <Users class="w-5 h-5" />
+              </button>
+
+              <button
+                type="button"
+                @click="activeTab = 'settings'"
+                class="w-12 h-12 rounded-2xl flex items-center justify-center transition"
+                :class="activeTab === 'settings' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
+                :aria-label="t.tabSettings"
+              >
+                <Settings class="w-5 h-5" />
+              </button>
+            </nav>
+          </div>
+
+          <div class="flex flex-col items-center gap-3">
+            <button
+              v-if="!isInstalled"
+              type="button"
+              @click="handleInstallApp"
+              class="w-11 h-11 rounded-2xl accent-soft-bg accent-text flex items-center justify-center hover:opacity-90"
+              :aria-label="t.installAppBtn"
+            >
+              <Smartphone class="w-5 h-5" />
+            </button>
+            <button type="button" @click="activeTab = 'settings'" class="rounded-full">
+              <AvatarBadge
+                :name="currentUser.displayName"
+                :avatar="currentUser.avatarDataUrl"
+                size="md"
+                :show-presence="true"
+                :online="connectionState === 'connected'"
+              />
+            </button>
+          </div>
+        </aside>
+
+        <!-- Desktop Sidebar List OR Active Mobile Tab -->
+        <aside
+          v-if="activeTab === 'chats'"
+          class="w-full md:w-80 lg:w-96 shrink-0 bg-white dark:bg-[#111827]/95 border-e border-slate-200 dark:border-white/[0.08] flex-col"
+          :class="activePeerId ? 'hidden md:flex' : 'flex'"
+        >
+          <div class="hidden md:flex items-center justify-between px-4 h-14 border-b border-slate-200 dark:border-white/[0.08]">
+            <h1 class="text-base font-extrabold">{{ t.brand }} · {{ t.tabChats }}</h1>
+            <span class="text-[11px] font-semibold text-slate-400 flex items-center gap-1.5">
+              <span
+                class="w-2 h-2 rounded-full"
+                :class="connectionState === 'connected' ? 'bg-emerald-500' : 'bg-amber-500'"
+              />
+              <span>{{ connectionState === 'connected' ? t.online : '...' }}</span>
+            </span>
+          </div>
+
+          <ChatListPane
             :lang="settings.lang"
             :current-user="currentUser"
-            :peer-id="activePeerId"
-            :peer-profile="directory[activePeerId]"
-            :presence="presenceMap[activePeerId]"
-            :is-typing="!!typingMap[activePeerId]"
-            :messages="chatsMap[activePeerId] || []"
-            @back="activePeerId = null"
-            @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
-            @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
-            @send-image="(url, caption) => sendChatMessage('image', caption, { mediaDataUrl: url })"
-            @start-call="startVoiceCall(activePeerId)"
-            @typing="(flag) => activePeerId !== currentUser?.id && realtime.sendInboxPacket(activePeerId!, { type: 'typing', fromId: currentUser!.id, toId: activePeerId!, isTyping: flag })"
-            @react="handleReaction"
-            @delete-msg="handleDeleteMessage"
+            :conversations="conversations"
+            :active-peer-id="activePeerId"
+            :presence-map="presenceMap"
+            :typing-map="typingMap"
+            :directory="directory"
+            @select-peer="openChatWithPeer"
+            @open-direct-id="openChatWithPeer"
           />
-          <div v-else class="flex-1 flex flex-col items-center justify-center p-8 text-center">
-            <div class="w-16 h-16 rounded-3xl accent-soft-bg accent-text flex items-center justify-center mb-4">
-              <Crown class="w-8 h-8" />
+        </aside>
+
+        <!-- Main Stage -->
+        <main
+          class="flex-1 min-w-0 h-full overflow-hidden"
+          :class="activeTab === 'chats' && !activePeerId ? 'hidden md:flex md:flex-col' : 'flex flex-col'"
+        >
+          <template v-if="activeTab === 'chats'">
+            <ChatRoomPane
+              v-if="activePeerId"
+              :lang="settings.lang"
+              :current-user="currentUser"
+              :peer-id="activePeerId"
+              :peer-profile="directory[activePeerId]"
+              :presence="presenceMap[activePeerId]"
+              :is-typing="!!typingMap[activePeerId]"
+              :messages="chatsMap[activePeerId] || []"
+              @back="activePeerId = null"
+              @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
+              @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
+              @send-image="(url, caption) => sendChatMessage('image', caption, { mediaDataUrl: url })"
+              @start-call="startVoiceCall(activePeerId)"
+              @typing="(flag) => activePeerId !== currentUser?.id && realtime.sendInboxPacket(activePeerId!, { type: 'typing', fromId: currentUser!.id, toId: activePeerId!, isTyping: flag })"
+              @react="handleReaction"
+              @delete-msg="handleDeleteMessage"
+            />
+            <div v-else class="flex-1 flex flex-col items-center justify-center p-8 text-center ck-royal-glow">
+              <div class="w-16 h-16 rounded-3xl accent-soft-bg accent-text flex items-center justify-center mb-4 ring-1 ring-amber-400/25">
+                <Crown class="w-8 h-8" />
+              </div>
+              <h2 class="text-xl font-extrabold">{{ t.brand }}</h2>
+              <p class="text-sm text-slate-500 dark:text-slate-400 mt-1.5 max-w-sm">
+                {{ t.emptyChatsHint }}
+              </p>
             </div>
-            <h2 class="text-xl font-extrabold">{{ t.brand }}</h2>
-            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1.5 max-w-sm">
-              {{ t.emptyChatsHint }}
-            </p>
-          </div>
-        </template>
+          </template>
 
-        <CallsPane
-          v-else-if="activeTab === 'calls'"
-          :lang="settings.lang"
-          :calls="callsLog"
-          @call-peer="startVoiceCall"
-        />
+          <CallsPane
+            v-else-if="activeTab === 'calls'"
+            :lang="settings.lang"
+            :calls="callsLog"
+            @call-peer="startVoiceCall"
+          />
 
-        <PeoplePane
-          v-else-if="activeTab === 'people'"
-          :lang="settings.lang"
-          :current-user="currentUser"
-          :directory="directory"
-          :presence-map="presenceMap"
-          @chat-peer="openChatWithPeer"
-          @call-peer="startVoiceCall"
-        />
+          <PeoplePane
+            v-else-if="activeTab === 'people'"
+            :lang="settings.lang"
+            :current-user="currentUser"
+            :directory="directory"
+            :presence-map="presenceMap"
+            @chat-peer="openChatWithPeer"
+            @call-peer="startVoiceCall"
+          />
 
-        <SettingsPane
-          v-else-if="activeTab === 'settings'"
-          :profile="currentUser"
-          :settings="settings"
-          :connection-state="connectionState"
-          :connected-endpoint="connectedEndpoint"
-          :is-installed="isInstalled"
-          @update-profile="handleUpdateProfile"
-          @update-settings="handleUpdateSettings"
-          @install-app="handleInstallApp"
-          @logout="handleLogout"
-        />
-      </main>
+          <SettingsPane
+            v-else-if="activeTab === 'settings'"
+            :profile="currentUser"
+            :settings="settings"
+            :connection-state="connectionState"
+            :connected-endpoint="connectedEndpoint"
+            :is-installed="isInstalled"
+            @update-profile="handleUpdateProfile"
+            @update-settings="handleUpdateSettings"
+            @install-app="handleInstallApp"
+            @logout="handleLogout"
+          />
+        </main>
+      </div>
+
+      <!-- Mobile Fixed Bottom Navigation Bar (56px, hidden only inside active chat conversation) -->
+      <nav
+        v-if="!(activeTab === 'chats' && activePeerId)"
+        class="md:hidden shrink-0 h-14 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-xl border-t border-slate-200 dark:border-white/[0.08] grid grid-cols-4 items-center pb-safe"
+        aria-label="Mobile bottom navigation"
+      >
+        <button
+          type="button"
+          @click="activeTab = 'chats'; activePeerId = null"
+          class="relative h-full flex flex-col items-center justify-center gap-0.5"
+          :class="activeTab === 'chats' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
+        >
+          <MessageCircle class="w-5 h-5" />
+          <span class="text-[10px] font-bold">{{ t.tabChats }}</span>
+          <span
+            v-if="totalUnread > 0"
+            class="absolute top-1.5 end-6 min-w-[16px] h-4 px-1 rounded-full accent-bg text-[9px] font-bold flex items-center justify-center"
+          >
+            {{ totalUnread }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          @click="activeTab = 'calls'"
+          class="h-full flex flex-col items-center justify-center gap-0.5"
+          :class="activeTab === 'calls' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
+        >
+          <Phone class="w-5 h-5" />
+          <span class="text-[10px] font-bold">{{ t.tabCalls }}</span>
+        </button>
+
+        <button
+          type="button"
+          @click="activeTab = 'people'"
+          class="h-full flex flex-col items-center justify-center gap-0.5"
+          :class="activeTab === 'people' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
+        >
+          <Users class="w-5 h-5" />
+          <span class="text-[10px] font-bold">{{ t.tabPeople }}</span>
+        </button>
+
+        <button
+          type="button"
+          @click="activeTab = 'settings'"
+          class="h-full flex flex-col items-center justify-center gap-0.5"
+          :class="activeTab === 'settings' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
+        >
+          <Settings class="w-5 h-5" />
+          <span class="text-[10px] font-bold">{{ t.tabSettings }}</span>
+        </button>
+      </nav>
     </div>
 
-    <!-- Mobile Fixed Bottom Navigation Bar (56px, hidden only inside active chat conversation) -->
-    <nav
-      v-if="!(activeTab === 'chats' && activePeerId)"
-      class="md:hidden shrink-0 h-14 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 items-center pb-safe"
-      aria-label="Mobile bottom navigation"
+    <!-- Live Voice Call Overlay -->
+    <VoiceCallOverlay
+      :lang="settings.lang"
+      :call-state="callState"
+      @accept="acceptIncomingCall"
+      @decline="declineIncomingCall"
+      @hangup="hangupCall"
+      @toggle-mute="toggleCallMute"
+      @toggle-speaker="toggleCallSpeaker"
+    />
+
+    <!-- PWA Install Guide Modal -->
+    <div
+      v-if="installHelpModal !== 'none'"
+      class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
     >
-      <button
-        type="button"
-        @click="activeTab = 'chats'; activePeerId = null"
-        class="relative h-full flex flex-col items-center justify-center gap-0.5"
-        :class="activeTab === 'chats' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
-      >
-        <MessageCircle class="w-5 h-5" />
-        <span class="text-[10px] font-bold">{{ t.tabChats }}</span>
-        <span
-          v-if="totalUnread > 0"
-          class="absolute top-1.5 end-6 min-w-[16px] h-4 px-1 rounded-full accent-bg text-[9px] font-bold flex items-center justify-center"
+      <div class="w-full max-w-sm rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h3 class="text-base font-extrabold">
+            {{ installHelpModal === 'ios' ? t.iosGuideTitle : t.installAppBtn }}
+          </h3>
+          <button type="button" @click="installHelpModal = 'none'" class="p-1.5">
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+        <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
+          {{ installHelpModal === 'ios' ? t.iosGuideBody : t.manualInstallBody }}
+        </p>
+        <button
+          type="button"
+          @click="installHelpModal = 'none'"
+          class="w-full min-h-[44px] rounded-xl accent-bg text-xs font-bold"
         >
-          {{ totalUnread }}
-        </span>
-      </button>
-
-      <button
-        type="button"
-        @click="activeTab = 'calls'"
-        class="h-full flex flex-col items-center justify-center gap-0.5"
-        :class="activeTab === 'calls' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
-      >
-        <Phone class="w-5 h-5" />
-        <span class="text-[10px] font-bold">{{ t.tabCalls }}</span>
-      </button>
-
-      <button
-        type="button"
-        @click="activeTab = 'people'"
-        class="h-full flex flex-col items-center justify-center gap-0.5"
-        :class="activeTab === 'people' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
-      >
-        <Users class="w-5 h-5" />
-        <span class="text-[10px] font-bold">{{ t.tabPeople }}</span>
-      </button>
-
-      <button
-        type="button"
-        @click="activeTab = 'settings'"
-        class="h-full flex flex-col items-center justify-center gap-0.5"
-        :class="activeTab === 'settings' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
-      >
-        <Settings class="w-5 h-5" />
-        <span class="text-[10px] font-bold">{{ t.tabSettings }}</span>
-      </button>
-    </nav>
-  </div>
-
-  <!-- Live Voice Call Overlay -->
-  <VoiceCallOverlay
-    :lang="settings.lang"
-    :call-state="callState"
-    @accept="acceptIncomingCall"
-    @decline="declineIncomingCall"
-    @hangup="hangupCall"
-    @toggle-mute="toggleCallMute"
-    @toggle-speaker="toggleCallSpeaker"
-  />
-
-  <!-- PWA Install Guide Modal -->
-  <div
-    v-if="installHelpModal !== 'none'"
-    class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
-  >
-    <div class="w-full max-w-sm rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
-      <div class="flex items-center justify-between">
-        <h3 class="text-base font-extrabold">
-          {{ installHelpModal === 'ios' ? t.iosGuideTitle : t.installAppBtn }}
-        </h3>
-        <button type="button" @click="installHelpModal = 'none'" class="p-1.5">
-          <X class="w-4 h-4" />
+          {{ t.close }}
         </button>
       </div>
-      <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
-        {{ installHelpModal === 'ios' ? t.iosGuideBody : t.manualInstallBody }}
-      </p>
-      <button
-        type="button"
-        @click="installHelpModal = 'none'"
-        class="w-full min-h-[44px] rounded-xl accent-bg text-xs font-bold"
-      >
-        {{ t.close }}
-      </button>
     </div>
-  </div>
+  </template>
 </template>

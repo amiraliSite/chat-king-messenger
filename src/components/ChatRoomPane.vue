@@ -169,7 +169,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="flex flex-col h-full bg-slate-100/60 dark:bg-[#0B0F17]">
+  <div class="flex flex-col h-full bg-slate-100/70 dark:bg-[#080C14] ck-royal-glow">
     <!-- Top Conversation Header -->
     <header class="shrink-0 h-14 px-3 sm:px-4 bg-white/90 dark:bg-[#131A26]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
       <div class="flex items-center gap-2.5 min-w-0">
@@ -243,7 +243,7 @@ onUnmounted(() => {
           :class="
             msg.fromId === currentUser.id
               ? 'accent-bg rounded-ee-sm'
-              : 'bg-white dark:bg-[#131A26] border border-slate-200/80 dark:border-slate-800 rounded-es-sm'
+              : 'bg-white dark:bg-[#141C2B]/95 border border-slate-200/90 dark:border-white/[0.08] rounded-es-sm shadow-md shadow-black/5 dark:shadow-black/30'
           "
         >
           <!-- Reply quote -->

@@ -116,3 +116,15 @@ export type InboxWirePacket =
       toId: string;
       emoji: string;
     };
+
+export type AuditEventType = 'visit' | 'register' | 'login' | 'admin_fail';
+
+export interface AuditEntry {
+  eventId: string;
+  type: AuditEventType;
+  userId: string;
+  displayName: string;
+  device: string;
+  screen: string;
+  timestamp: number;
+}

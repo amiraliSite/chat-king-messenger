@@ -10,6 +10,7 @@ const handle = app.getRequestHandler();
 const userSockets = new Map<string, Set<WebSocket>>();
 const userDirectory = new Map<string, unknown>();
 const presenceStore = new Map<string, unknown>();
+const auditStore = new Map<string, unknown>();
 
 app.prepare().then(() => {
   const server = createServer((req, res) => handle(req, res));
@@ -28,6 +29,9 @@ app.prepare().then(() => {
 
           for (const profile of userDirectory.values()) {
             ws.send(JSON.stringify({ channel: 'user', payload: profile }));
+          }
+          for (const aud of auditStore.values()) {
+            ws.send(JSON.stringify({ channel: 'audit', payload: aud }));
           }
           for (const pres of presenceStore.values()) {
             ws.send(JSON.stringify({ channel: 'presence', payload: pres }));
@@ -51,6 +55,14 @@ app.prepare().then(() => {
           for (const set of userSockets.values()) {
             for (const client of set) {
               if (client.readyState === 1) client.send(JSON.stringify({ channel: 'presence', payload }));
+            }
+          }
+        } else if (topic.includes('/audit_v1/')) {
+          const eid = topic.split('/').pop()!;
+          auditStore.set(eid, payload);
+          for (const set of userSockets.values()) {
+            for (const client of set) {
+              if (client.readyState === 1) client.send(JSON.stringify({ channel: 'audit', payload }));
             }
           }
         } else if (topic.includes('/inbox/') || topic.includes('/rtc/')) {

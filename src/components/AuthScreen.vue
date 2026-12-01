@@ -130,7 +130,7 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="min-h-screen flex flex-col justify-between bg-slate-50 dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 p-4 sm:p-6">
+  <div class="min-h-screen flex flex-col justify-between bg-slate-50 dark:bg-[#080C14] ck-royal-glow text-slate-900 dark:text-slate-100 p-4 sm:p-6">
     <!-- Top Controls -->
     <header class="max-w-5xl w-full mx-auto flex items-center justify-between gap-4 py-1">
       <div class="flex items-center gap-2.5">
@@ -215,7 +215,7 @@ async function handleSubmit() {
 
       <!-- Right Auth Card -->
       <section class="lg:col-span-6 w-full max-w-md mx-auto">
-        <div class="rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 p-5 sm:p-7 shadow-xl shadow-black/5 dark:shadow-black/40">
+        <div class="rounded-3xl bg-white/95 dark:bg-[#111827]/90 backdrop-blur-xl border border-slate-200/90 dark:border-white/[0.09] p-5 sm:p-7 shadow-2xl shadow-black/10 dark:shadow-black/60">
           <!-- Mode Switcher -->
           <div class="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 dark:bg-[#0B0F17] mb-5">
             <button

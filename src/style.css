@@ -4,30 +4,35 @@
 @layer base {
   :root {
     --ck-accent: #d99b1e;
+    --ck-accent-end: #f0c65d;
     --ck-accent-soft: rgba(217, 155, 30, 0.14);
     --ck-accent-contrast: #0b0f17;
   }
 
   [data-accent="gold"] {
     --ck-accent: #e5b84b;
+    --ck-accent-end: #f6d77d;
     --ck-accent-soft: rgba(229, 184, 75, 0.16);
     --ck-accent-contrast: #0b0f17;
   }
 
   [data-accent="sapphire"] {
     --ck-accent: #3b82f6;
+    --ck-accent-end: #60a5fa;
     --ck-accent-soft: rgba(59, 130, 246, 0.16);
     --ck-accent-contrast: #ffffff;
   }
 
   [data-accent="emerald"] {
     --ck-accent: #10b981;
+    --ck-accent-end: #34d399;
     --ck-accent-soft: rgba(16, 185, 129, 0.16);
     --ck-accent-contrast: #06281e;
   }
 
   [data-accent="ruby"] {
     --ck-accent: #f43f5e;
+    --ck-accent-end: #fb7185;
     --ck-accent-soft: rgba(244, 63, 94, 0.16);
     --ck-accent-contrast: #ffffff;
   }
@@ -58,7 +63,6 @@
   padding-top: env(safe-area-inset-top);
 }
 
-/* Custom subtle scrollbars */
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;
@@ -74,7 +78,7 @@
 }
 
 .accent-bg {
-  background-color: var(--ck-accent);
+  background: linear-gradient(135deg, var(--ck-accent) 0%, var(--ck-accent-end) 100%);
   color: var(--ck-accent-contrast);
 }
 
@@ -88,4 +92,10 @@
 
 .accent-border {
   border-color: var(--ck-accent);
+}
+
+.ck-royal-glow {
+  background-image:
+    radial-gradient(600px circle at 85% 10%, rgba(229, 184, 75, 0.08), transparent 60%),
+    radial-gradient(500px circle at 15% 85%, rgba(59, 130, 246, 0.06), transparent 60%);
 }
