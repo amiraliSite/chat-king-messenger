@@ -1,7 +1,7 @@
 // Cryptographic verifiers only — plaintext route & password are NEVER stored in source control.
-const SECRET_ROUTE_SHA256 = '3b2a199e610a641c7b5f038a18dbebc77d2b12d82dbfd7debecbe3faa01fdcac';
-const ADMIN_SALT = 'ck_vault_salt_amir97_v1_8842a';
-const ADMIN_PBKDF2_HEX = '18d3ffa679f0a17731dd57edd2cf8b8528058bc3a7f2fa784ba1df4e5f3f76bc';
+const SECRET_ROUTE_SHA256 = 'f30aa74a40ad109fba6c9e10501abb17e224ff6c30ac3a60fde841d67c2795be';
+const ADMIN_SALT = 'ck_vault_salt_8c38220bb4c2';
+const ADMIN_PBKDF2_HEX = '33179f4b244de9a110525f696ba70a0be88fa342a07cb9a9024bdf7062862fae';
 const LOCK_STORAGE_KEY = 'ck_vault_lock_until_v1';
 
 async function sha256Hex(input: string): Promise<string> {
