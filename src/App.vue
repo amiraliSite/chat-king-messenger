@@ -92,7 +92,17 @@ const isAdminVaultRoute = ref(false);
 const directorySynced = ref(false);
 
 const directory = ref<Record<string, UserProfile>>({});
-const presenceMap = ref<Record<string, PresenceInfo>>({});
+const rawPresenceMap = ref<Record<string, PresenceInfo>>({});
+const nowTick = ref(Date.now());
+let presenceTickTimer: number | null = null;
+const presenceMap = computed<Record<string, PresenceInfo>>(() => {
+  const out: Record<string, PresenceInfo> = {};
+  for (const [id, info] of Object.entries(rawPresenceMap.value)) {
+    const fresh = info.online && nowTick.value - info.lastSeen < 45_000;
+    out[id] = { ...info, online: fresh };
+  }
+  return out;
+});
 const typingMap = ref<Record<string, boolean>>({});
 const publicTypingUsers = ref<Record<string, { name: string; timer: number }>>({});
 const chatsMap = ref<Record<string, ChatMessage[]>>({});
@@ -369,7 +379,12 @@ function setupRealtime(userId: string) {
       mergeProfileIntoDirectory(profile);
     },
     onPresenceUpdate(presence) {
-      presenceMap.value = { ...presenceMap.value, [presence.id]: presence };
+      if (!presence || !presence.id) return;
+      const prev = rawPresenceMap.value[presence.id];
+      if (prev && presence.lastSeen < prev.lastSeen) return;
+      // Equal timestamp tie-breaker: prefer online: true
+      if (prev && presence.lastSeen === prev.lastSeen && prev.online && !presence.online) return;
+      rawPresenceMap.value = { ...rawPresenceMap.value, [presence.id]: presence };
     },
     onAuditEntry(entry) {
       saveAuditEntry(entry);
@@ -414,7 +429,21 @@ function setupRealtime(userId: string) {
       };
     },
     onHistoryMessage(msg) {
-      upsertHistoryMessage(msg, false);
+      const isFreshIncoming =
+        !!currentUser.value &&
+        msg.fromId !== currentUser.value.id &&
+        Date.now() - msg.timestamp < 90_000;
+      upsertHistoryMessage(msg, isFreshIncoming);
+      if (isFreshIncoming && currentUser.value) {
+        const isViewing = activeTab.value === 'chats' && activePeerId.value === msg.fromId;
+        realtime.sendInboxPacket(msg.fromId, {
+          type: 'ack',
+          messageIds: [msg.id],
+          fromId: currentUser.value.id,
+          toId: msg.fromId,
+          status: isViewing ? 'seen' : 'delivered',
+        });
+      }
     },
     onHistoryMessageDelete(msgId) {
       const nextMap: Record<string, ChatMessage[]> = {};
@@ -511,6 +540,7 @@ async function handleAuthenticated(profile: UserProfile, isNew: boolean, recordA
   localStorage.setItem(SESSION_KEY, profile.id);
   await saveProfilePersistent(profile);
   await loadAccountData(profile.id);
+  realtime.setCurrentProfile(profile);
   setupRealtime(profile.id);
   realtime.publishUserProfile(profile);
   if (recordAudit) {
@@ -527,6 +557,7 @@ function handleUpdateProfile(updated: UserProfile) {
   currentUser.value = updated;
   directory.value = { ...directory.value, [updated.id]: updated };
   saveProfilePersistent(updated);
+  realtime.setCurrentProfile(updated);
   realtime.publishUserProfile(updated);
 }
 
@@ -541,6 +572,7 @@ function handleUpdateSettings(updated: UserSettings) {
 }
 
 function handleLogout() {
+  realtime.setCurrentProfile(null);
   realtime.disconnect();
   voiceEngine.cleanup();
   localStorage.removeItem(SESSION_KEY);
@@ -1000,6 +1032,9 @@ function toggleCallSpeaker() {
 }
 
 onMounted(async () => {
+  presenceTickTimer = window.setInterval(() => {
+    nowTick.value = Date.now();
+  }, 8000);
   window.addEventListener('hashchange', checkSecretRoute);
   await checkSecretRoute();
 
@@ -1041,6 +1076,7 @@ onUnmounted(() => {
   window.removeEventListener('hashchange', checkSecretRoute);
   realtime.disconnect();
   voiceEngine.cleanup();
+  if (presenceTickTimer) window.clearInterval(presenceTickTimer);
   if (callDurationTimer) window.clearInterval(callDurationTimer);
 });
 </script>
