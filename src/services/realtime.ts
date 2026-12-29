@@ -12,8 +12,8 @@ import type {
 
 const NAMESPACE = 'chatking_amirali_v1';
 const CLOUD_BROKERS = [
-  'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
+  'wss://broker.emqx.io:8084/mqtt',
 ];
 const MAX_RETAINED_BYTES = 420_000;
 
@@ -411,8 +411,20 @@ export class ChatKingRealtime {
     let sentToAny = false;
     for (const slot of this.brokers) {
       if (slot.connected && slot.client?.connected) {
-        slot.client.publish(topic, payload, { qos: 1, retain });
-        sentToAny = true;
+        try {
+          slot.client.publish(topic, payload, { qos: 1, retain }, (err) => {
+            if (err && !this.disposed) {
+              // Retry failed publish on the next tick via any healthy sibling broker
+              const alt = this.brokers.find((b) => b !== slot && b.connected && b.client?.connected);
+              if (alt?.client) {
+                try { alt.client.publish(topic, payload, { qos: 1, retain }); } catch {}
+              }
+            }
+          });
+          sentToAny = true;
+        } catch {
+          // try sibling broker
+        }
       }
     }
     if (!sentToAny) {

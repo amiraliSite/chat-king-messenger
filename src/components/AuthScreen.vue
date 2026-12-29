@@ -101,7 +101,7 @@ async function handleAvatarSelect(event: Event) {
   const file = input.files?.[0];
   if (!file) return;
   try {
-    avatarDataUrl.value = await compressImageFile(file, 180, 0.78, true);
+    avatarDataUrl.value = await compressImageFile(file, 128, 0.62, true);
   } catch {
     errorMsg.value =
       props.lang === 'fa' ? 'تصویر انتخاب‌شده قابل پردازش نیست.' : 'Selected image could not be processed.';

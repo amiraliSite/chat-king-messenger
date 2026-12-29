@@ -61,7 +61,7 @@ async function onAvatarPick(event: Event) {
   const file = input.files?.[0];
   if (!file) return;
   try {
-    editAvatar.value = await compressImageFile(file, 180, 0.78, true);
+    editAvatar.value = await compressImageFile(file, 128, 0.62, true);
     saveProfile();
   } catch {
     // ignore

@@ -104,6 +104,68 @@ const presenceMap = computed<Record<string, PresenceInfo>>(() => {
   return out;
 });
 const typingMap = ref<Record<string, boolean>>({});
+const dmTypingTimers: Record<string, number> = {};
+const lastRetryByPeer: Record<string, number> = {};
+
+function setPeerTyping(peerId: string, isTyping: boolean) {
+  if (!peerId) return;
+  if (dmTypingTimers[peerId]) {
+    window.clearTimeout(dmTypingTimers[peerId]);
+    delete dmTypingTimers[peerId];
+  }
+  if (!isTyping) {
+    if (typingMap.value[peerId]) {
+      typingMap.value = { ...typingMap.value, [peerId]: false };
+    }
+    return;
+  }
+  typingMap.value = { ...typingMap.value, [peerId]: true };
+  dmTypingTimers[peerId] = window.setTimeout(() => {
+    delete dmTypingTimers[peerId];
+    if (typingMap.value[peerId]) {
+      typingMap.value = { ...typingMap.value, [peerId]: false };
+    }
+  }, 3500);
+}
+
+function clearPublicTyping(fromId: string) {
+  const prev = publicTypingUsers.value[fromId];
+  if (!prev) return;
+  window.clearTimeout(prev.timer);
+  const copy = { ...publicTypingUsers.value };
+  delete copy[fromId];
+  publicTypingUsers.value = copy;
+}
+
+function retryPendingMessagesForPeer(peerId: string) {
+  if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID || peerId === currentUser.value.id) return;
+  const now = Date.now();
+  if (now - (lastRetryByPeer[peerId] || 0) < 4000) return;
+  const list = chatsMap.value[peerId];
+  if (!list || !list.length) return;
+  const pending = list
+    .filter((m) => m.fromId === currentUser.value!.id && m.status === 'sent' && now - m.timestamp < 86_400_000)
+    .slice(-15);
+  if (!pending.length) return;
+  lastRetryByPeer[peerId] = now;
+  const lightProfile: UserProfile = { ...currentUser.value, avatarDataUrl: '' };
+  for (const m of pending) {
+    const wireMsg: ChatMessage = { ...m, senderAvatar: undefined };
+    realtime.publishHistoryMessage(peerId, wireMsg);
+    realtime.sendInboxPacket(peerId, {
+      type: 'message',
+      message: wireMsg,
+      senderProfile: lightProfile,
+    });
+  }
+}
+
+function retryAllPendingMessages() {
+  if (!currentUser.value) return;
+  for (const peerId of Object.keys(chatsMap.value)) {
+    retryPendingMessagesForPeer(peerId);
+  }
+}
 const publicTypingUsers = ref<Record<string, { name: string; timer: number }>>({});
 const chatsMap = ref<Record<string, ChatMessage[]>>({});
 const publicMessages = ref<ChatMessage[]>([]);
@@ -274,8 +336,12 @@ function mergeProfileIntoDirectory(profile: UserProfile) {
     return;
   }
   if (!existing || profile.updatedAt >= existing.updatedAt) {
-    directory.value = { ...directory.value, [profile.id]: profile };
-    saveProfilePersistent(profile);
+    const nextProfile: UserProfile =
+      existing && existing.avatarDataUrl && !profile.avatarDataUrl
+        ? { ...profile, avatarDataUrl: existing.avatarDataUrl }
+        : profile;
+    directory.value = { ...directory.value, [profile.id]: nextProfile };
+    saveProfilePersistent(nextProfile);
   }
 }
 
@@ -285,6 +351,9 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
   const peerId = msg.fromId === myId ? msg.toId : msg.fromId;
   if (!peerId || peerId === PUBLIC_ROOM_ID) return;
 
+  if (msg.fromId !== myId) {
+    setPeerTyping(msg.fromId, false);
+  }
   ensurePeerConversation(peerId);
   const list = chatsMap.value[peerId] || [];
   const existingIdx = list.findIndex((m) => m.id === msg.id);
@@ -293,11 +362,18 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
   if (existingIdx >= 0) {
     const existing = list[existingIdx];
     const nextReactions = { ...(existing.reactions || {}), ...(msg.reactions || {}) };
+    const mergedStatus =
+      existing.status === 'seen' || msg.status === 'seen'
+        ? 'seen'
+        : existing.status === 'delivered' || msg.status === 'delivered'
+          ? 'delivered'
+          : msg.status;
     const updated: ChatMessage = {
       ...existing,
       ...msg,
+      senderAvatar: msg.senderAvatar || existing.senderAvatar,
       reactions: Object.keys(nextReactions).length > 0 ? nextReactions : undefined,
-      status: existing.status === 'seen' ? 'seen' : msg.status,
+      status: mergedStatus,
     };
     const nextList = [...list];
     nextList[existingIdx] = updated;
@@ -328,6 +404,7 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
 
 function upsertPublicMessage(msg: ChatMessage, liveNotify = false) {
   if (!msg || !msg.id) return;
+  if (msg.fromId) clearPublicTyping(msg.fromId);
   const idx = publicMessages.value.findIndex((m) => m.id === msg.id);
   if (idx >= 0) {
     const prev = publicMessages.value[idx];
@@ -374,6 +451,7 @@ function setupRealtime(userId: string) {
     },
     onDirectorySynced() {
       directorySynced.value = true;
+      retryAllPendingMessages();
     },
     onUserDirectoryUpdate(profile) {
       mergeProfileIntoDirectory(profile);
@@ -385,6 +463,9 @@ function setupRealtime(userId: string) {
       // Equal timestamp tie-breaker: prefer online: true
       if (prev && presence.lastSeen === prev.lastSeen && prev.online && !presence.online) return;
       rawPresenceMap.value = { ...rawPresenceMap.value, [presence.id]: presence };
+      if (presence.online && currentUser.value && presence.id !== currentUser.value.id) {
+        retryPendingMessagesForPeer(presence.id);
+      }
     },
     onAuditEntry(entry) {
       saveAuditEntry(entry);
@@ -507,11 +588,16 @@ function setupRealtime(userId: string) {
         const ids = new Set(packet.messageIds);
         chatsMap.value = {
           ...chatsMap.value,
-          [peerId]: list.map((m) => (ids.has(m.id) ? { ...m, status: packet.status } : m)),
+          [peerId]: list.map((m) => {
+            if (!ids.has(m.id)) return m;
+            if (m.status === 'seen' && packet.status === 'delivered') return m;
+            return { ...m, status: packet.status };
+          }),
         };
         persistChats();
       } else if (packet.type === 'typing') {
-        typingMap.value = { ...typingMap.value, [packet.fromId]: packet.isTyping };
+        setPeerTyping(packet.fromId, !!packet.isTyping);
+        if (packet.isTyping) retryPendingMessagesForPeer(packet.fromId);
       } else if (packet.type === 'reaction') {
         const peerId = packet.fromId === currentUser.value.id ? packet.toId : packet.fromId;
         const list = chatsMap.value[peerId];
@@ -1078,6 +1164,9 @@ onUnmounted(() => {
   voiceEngine.cleanup();
   if (presenceTickTimer) window.clearInterval(presenceTickTimer);
   if (callDurationTimer) window.clearInterval(callDurationTimer);
+  for (const timer of Object.values(dmTypingTimers)) {
+    window.clearTimeout(timer);
+  }
 });
 </script>
 

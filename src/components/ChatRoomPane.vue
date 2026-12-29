@@ -69,6 +69,7 @@ let mediaRecorder: MediaRecorder | null = null;
 let recordChunks: Blob[] = [];
 let recordTimer: number | null = null;
 let typingDebounce: number | null = null;
+let lastTypingSentAt = 0;
 
 function getSenderName(msg: ChatMessage): string {
   return props.directory?.[msg.fromId]?.displayName || msg.senderName || `@${msg.fromId}`;
@@ -78,7 +79,7 @@ function getSenderAvatar(msg: ChatMessage): string {
   return props.directory?.[msg.fromId]?.avatarDataUrl || msg.senderAvatar || '';
 }
 
-watch(() => props.peerId, () => { replyTarget.value = null; activeMenuMsgId.value = null; });
+watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; activeMenuMsgId.value = null; });
 
 watch(
   () => [props.peerId, props.messages.length],
@@ -91,15 +92,39 @@ watch(
   { immediate: true }
 );
 
+function stopTypingNow() {
+  if (typingDebounce) {
+    window.clearTimeout(typingDebounce);
+    typingDebounce = null;
+  }
+  if (lastTypingSentAt > 0) {
+    lastTypingSentAt = 0;
+    emit('typing', false);
+  }
+}
+
 function onDraftInput() {
-  emit('typing', draftText.value.trim().length > 0);
+  const hasText = draftText.value.trim().length > 0;
+  if (!hasText) {
+    stopTypingNow();
+    return;
+  }
+  const now = Date.now();
+  if (now - lastTypingSentAt > 1200) {
+    lastTypingSentAt = now;
+    emit('typing', true);
+  }
   if (typingDebounce) window.clearTimeout(typingDebounce);
-  typingDebounce = window.setTimeout(() => emit('typing', false), 2000);
+  typingDebounce = window.setTimeout(() => {
+    lastTypingSentAt = 0;
+    emit('typing', false);
+  }, 2000);
 }
 
 function submitText() {
   const txt = draftText.value.trim();
   if (!txt) return;
+  stopTypingNow();
   emit('send-text', txt, replyTarget.value ?? undefined);
   draftText.value = '';
   replyTarget.value = null;
@@ -174,6 +199,7 @@ async function toggleRecording() {
 }
 
 onUnmounted(() => {
+  stopTypingNow();
   if (recordTimer) window.clearInterval(recordTimer);
   if (typingDebounce) window.clearTimeout(typingDebounce);
   if (mediaRecorder && mediaRecorder.state === 'recording') {
@@ -430,6 +456,7 @@ onUnmounted(() => {
         v-else
         v-model="draftText"
         @input="onDraftInput"
+        @blur="stopTypingNow"
         type="text"
         :placeholder="t.typeMessage"
         class="flex-1 min-h-[44px] px-3.5 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/40"
