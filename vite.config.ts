@@ -23,7 +23,7 @@ export default defineConfig({
         id: BASE,
         name: 'Zahra Princess | زهرا پرنسس',
         short_name: 'Zahra Princess',
-        description: 'پیام‌رسان موبایلی واقعی با صفحه عمومی دائمی، تماس صوتی زنده و ورود با آیدی یکتا',
+        description: 'پیام‌رسان خصوصی موبایلی با درخواست گفتگو، تماس صوتی زنده و ورود با آیدی یکتا',
         lang: 'fa',
         dir: 'rtl',
         theme_color: '#0B0F17',

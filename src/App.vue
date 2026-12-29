@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { Crown, Globe, MessageCircle, Phone, Settings, Users, Smartphone, X } from 'lucide-vue-next';
+import { Crown, MessageCircle, Phone, Settings, Users, Smartphone, X } from 'lucide-vue-next';
 import AdminVault from './components/AdminVault.vue';
 import AuthScreen from './components/AuthScreen.vue';
 import AvatarBadge from './components/AvatarBadge.vue';
@@ -26,6 +26,7 @@ import {
   loadCallsPersistent,
   loadChatsPersistent,
   loadPublicMessagesPersistent,
+  loadRelationshipsPersistent,
   loadWallpaperPersistent,
   loadUnreadPersistent,
   saveAuditPersistent,
@@ -33,6 +34,7 @@ import {
   saveChatsPersistent,
   saveProfilePersistent,
   savePublicMessagesPersistent,
+  saveRelationshipsPersistent,
   saveWallpaperPersistent,
   saveUnreadPersistent,
 } from './services/storage';
@@ -47,6 +49,9 @@ import {
   type ConnectionState,
   type MainTab,
   type PresenceInfo,
+  type RelationRecord,
+  type RelationStatus,
+  type RelationWirePacket,
   type RTCSignalPacket,
   type UserProfile,
   type UserSettings,
@@ -109,6 +114,145 @@ const presenceMap = computed<Record<string, PresenceInfo>>(() => {
 const typingMap = ref<Record<string, boolean>>({});
 const dmTypingTimers: Record<string, number> = {};
 const lastRetryByPeer: Record<string, number> = {};
+
+function getRelationStatus(peerId: string): RelationStatus {
+  if (!currentUser.value) return 'none';
+  if (peerId === currentUser.value.id) return 'accepted';
+  return relationsMap.value[peerId]?.status || 'none';
+}
+
+function canCommunicateWith(peerId: string): boolean {
+  if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID) return false;
+  if (peerId === currentUser.value.id) return true;
+  return getRelationStatus(peerId) === 'accepted';
+}
+
+function persistRelations() {
+  if (!currentUser.value) return;
+  saveRelationshipsPersistent(currentUser.value.id, relationsMap.value);
+}
+
+function setRelation(peerId: string, status: RelationStatus, timestamp = Date.now(), peerName?: string) {
+  if (!currentUser.value || !peerId || peerId === currentUser.value.id || peerId === PUBLIC_ROOM_ID) return;
+  const prev = relationsMap.value[peerId];
+  relationsMap.value = {
+    ...relationsMap.value,
+    [peerId]: {
+      peerId,
+      status,
+      updatedAt: timestamp,
+      peerName: peerName || prev?.peerName || directory.value[peerId]?.displayName,
+    },
+  };
+  persistRelations();
+}
+
+function applyIncomingRelation(packet: RelationWirePacket) {
+  if (!currentUser.value || !packet || !packet.fromId || packet.fromId === currentUser.value.id) return;
+  const peerId = packet.fromId;
+  const prev = relationsMap.value[peerId];
+  // Ignore stale updates
+  if (prev && packet.timestamp && packet.timestamp < prev.updatedAt) return;
+
+  if (packet.status === 'blocked') {
+    // Never overwrite my own block decision with peer's
+    if (prev?.status === 'blocked_by_me') return;
+    setRelation(peerId, 'blocked_by_peer', packet.timestamp || Date.now(), packet.fromName);
+    setPeerTyping(peerId, false);
+    return;
+  }
+
+  if (packet.status === 'unblocked') {
+    if (prev?.status === 'blocked_by_peer') {
+      setRelation(peerId, 'none', packet.timestamp || Date.now(), packet.fromName);
+    }
+    return;
+  }
+
+  if (packet.status === 'accepted') {
+    if (prev?.status === 'blocked_by_me') return;
+    setRelation(peerId, 'accepted', packet.timestamp || Date.now(), packet.fromName);
+    ensurePeerConversation(peerId);
+    playUiTone('connect', settings.value.soundEnabled);
+    return;
+  }
+
+  if (packet.status === 'pending') {
+    if (prev?.status === 'blocked_by_me' || prev?.status === 'accepted') return;
+    setRelation(peerId, 'pending_in', packet.timestamp || Date.now(), packet.fromName);
+    ensurePeerConversation(peerId);
+    if (Date.now() - (packet.timestamp || 0) < 60_000) {
+      playUiTone('message', settings.value.soundEnabled);
+      if (settings.value.vibrationEnabled && navigator.vibrate) navigator.vibrate(60);
+    }
+  }
+}
+
+function sendChatRequest(peerId: string) {
+  if (!currentUser.value || !peerId || peerId === currentUser.value.id || peerId === PUBLIC_ROOM_ID) return;
+  const current = getRelationStatus(peerId);
+  if (current === 'accepted' || current === 'blocked_by_me' || current === 'blocked_by_peer' || current === 'pending_out') {
+    return;
+  }
+  const now = Date.now();
+  setRelation(peerId, 'pending_out', now);
+  ensurePeerConversation(peerId);
+  realtime.publishRelation(peerId, {
+    fromId: currentUser.value.id,
+    toId: peerId,
+    status: 'pending',
+    fromName: currentUser.value.displayName,
+    timestamp: now,
+  });
+  playUiTone('send', settings.value.soundEnabled);
+}
+
+function acceptChatRequest(peerId: string) {
+  if (!currentUser.value || !peerId || peerId === currentUser.value.id || peerId === PUBLIC_ROOM_ID) return;
+  const now = Date.now();
+  setRelation(peerId, 'accepted', now);
+  ensurePeerConversation(peerId);
+  realtime.publishRelation(peerId, {
+    fromId: currentUser.value.id,
+    toId: peerId,
+    status: 'accepted',
+    fromName: currentUser.value.displayName,
+    timestamp: now,
+  });
+  playUiTone('connect', settings.value.soundEnabled);
+}
+
+function rejectAndBlockUser(peerId: string) {
+  if (!currentUser.value || !peerId || peerId === currentUser.value.id || peerId === PUBLIC_ROOM_ID) return;
+  const now = Date.now();
+  setRelation(peerId, 'blocked_by_me', now);
+  setPeerTyping(peerId, false);
+  realtime.publishRelation(peerId, {
+    fromId: currentUser.value.id,
+    toId: peerId,
+    status: 'blocked',
+    fromName: currentUser.value.displayName,
+    timestamp: now,
+  });
+}
+
+function unblockUser(peerId: string) {
+  if (!currentUser.value || !peerId || peerId === currentUser.value.id || peerId === PUBLIC_ROOM_ID) return;
+  if (getRelationStatus(peerId) !== 'blocked_by_me') return;
+  const now = Date.now();
+  setRelation(peerId, 'none', now);
+  realtime.publishRelation(peerId, {
+    fromId: currentUser.value.id,
+    toId: peerId,
+    status: 'unblocked',
+    fromName: currentUser.value.displayName,
+    timestamp: now,
+  });
+}
+
+const incomingRequestsCount = computed(
+  () => Object.values(relationsMap.value).filter((r) => r.status === 'pending_in').length
+);
 
 function isCurrentlyViewingPeer(peerId: string): boolean {
   if (!peerId) return false;
@@ -216,7 +360,7 @@ function clearPublicTyping(fromId: string) {
 }
 
 function retryPendingMessagesForPeer(peerId: string) {
-  if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID || peerId === currentUser.value.id) return;
+  if (!currentUser.value || !canCommunicateWith(peerId) || peerId === currentUser.value.id) return;
   const now = Date.now();
   if (now - (lastRetryByPeer[peerId] || 0) < 4000) return;
   const list = chatsMap.value[peerId];
@@ -251,6 +395,7 @@ const publicUnread = ref(0);
 const unreadMap = ref<Record<string, number>>({});
 const seenCursors = ref<Record<string, number>>({});
 const chatWallpaperUrl = ref<string>('');
+const relationsMap = ref<Record<string, RelationRecord>>({});
 const callsLog = ref<CallRecord[]>([]);
 const auditEntries = ref<AuditEntry[]>(loadAuditLogSync());
 const connectionState = ref<ConnectionState>('connecting');
@@ -361,12 +506,14 @@ async function checkSecretRoute() {
 }
 
 async function loadAccountData(userId: string) {
-  const [savedChats, savedUnread, savedCalls, savedPub] = await Promise.all([
+  const [savedChats, savedUnread, savedCalls, savedPub, savedRels] = await Promise.all([
     loadChatsPersistent(userId),
     loadUnreadPersistent(userId),
     loadCallsPersistent(userId),
     loadPublicMessagesPersistent(),
+    loadRelationshipsPersistent(userId),
   ]);
+  relationsMap.value = savedRels;
 
   const mergedChats: Record<string, ChatMessage[]> = { ...savedChats };
   if (!mergedChats[userId]) mergedChats[userId] = [];
@@ -599,6 +746,9 @@ function setupRealtime(userId: string) {
       };
     },
     onHistoryMessage(msg) {
+      if (currentUser.value && msg.fromId !== currentUser.value.id && !canCommunicateWith(msg.fromId)) {
+        return;
+      }
       const isFreshIncoming =
         !!currentUser.value &&
         msg.fromId !== currentUser.value.id &&
@@ -661,10 +811,20 @@ function setupRealtime(userId: string) {
     onSeenCursor(data) {
       applySeenCursor(data.peerId, data.seenUpTo);
     },
+    onRelationUpdate(packet) {
+      applyIncomingRelation(packet);
+    },
     onInboxPacket(packet) {
       if (!currentUser.value) return;
+      if (packet.type === 'relation') {
+        applyIncomingRelation(packet.payload);
+        return;
+      }
       if (packet.type === 'message') {
         const msg = packet.message;
+        if (msg.fromId !== currentUser.value.id && !canCommunicateWith(msg.fromId)) {
+          return;
+        }
         if (packet.senderProfile) {
           mergeProfileIntoDirectory(packet.senderProfile);
         }
@@ -700,9 +860,11 @@ function setupRealtime(userId: string) {
         };
         persistChats();
       } else if (packet.type === 'typing') {
+        if (!canCommunicateWith(packet.fromId)) return;
         setPeerTyping(packet.fromId, !!packet.isTyping);
         if (packet.isTyping) retryPendingMessagesForPeer(packet.fromId);
       } else if (packet.type === 'reaction') {
+        if (packet.fromId !== currentUser.value.id && !canCommunicateWith(packet.fromId)) return;
         const peerId = packet.fromId === currentUser.value.id ? packet.toId : packet.fromId;
         const list = chatsMap.value[peerId];
         if (!list) return;
@@ -737,10 +899,7 @@ async function handleAuthenticated(profile: UserProfile, isNew: boolean, recordA
     recordClientTelemetry(isNew ? 'register' : 'login', profile.id, profile.displayName);
   }
   activeTab.value = 'chats';
-  // On desktop, open Public Room immediately so the user lands directly on the live feed
-  if (window.innerWidth >= 768 && !activePeerId.value) {
-    activePeerId.value = PUBLIC_ROOM_ID;
-  }
+  if (activePeerId.value === PUBLIC_ROOM_ID) activePeerId.value = null;
 }
 
 function handleUpdateProfile(updated: UserProfile) {
@@ -769,6 +928,7 @@ function handleLogout() {
   currentUser.value = null;
   activePeerId.value = null;
   seenCursors.value = {};
+  relationsMap.value = {};
   setupRealtime('');
 }
 
@@ -784,41 +944,44 @@ async function handleInstallApp() {
 const conversations = computed<ConversationSummary[]>(() => {
   if (!currentUser.value) return [];
 
-  const publicSummary: ConversationSummary = {
-    peerId: PUBLIC_ROOM_ID,
-    peerName: t.value.publicRoomTitle,
-    peerAvatar: '',
-    lastMessage: publicMessages.value[publicMessages.value.length - 1],
-    unreadCount: publicUnread.value,
-    isSaved: false,
-    isPublic: true,
-  };
+  const peerIds = new Set<string>([
+    currentUser.value.id,
+    ...Object.keys(chatsMap.value).filter((pid) => pid !== PUBLIC_ROOM_ID),
+    ...Object.keys(relationsMap.value).filter(
+      (pid) => relationsMap.value[pid]?.status === 'pending_in' || relationsMap.value[pid]?.status === 'pending_out' || relationsMap.value[pid]?.status === 'accepted'
+    ),
+  ]);
 
-  const privateEntries = Object.keys(chatsMap.value)
-    .filter((pid) => pid !== PUBLIC_ROOM_ID)
+  return Array.from(peerIds)
+    .filter((pid) => {
+      if (pid === currentUser.value!.id) return true;
+      const st = getRelationStatus(pid);
+      return st !== 'blocked_by_me';
+    })
     .map((peerId) => {
       const isSaved = peerId === currentUser.value!.id;
       const peerProfile = directory.value[peerId];
+      const rel = relationsMap.value[peerId];
       const msgs = chatsMap.value[peerId] || [];
       const lastMessage = msgs[msgs.length - 1];
       return {
         peerId,
-        peerName: isSaved ? t.value.savedMessages : peerProfile?.displayName || `@${peerId}`,
+        peerName: isSaved ? t.value.savedMessages : peerProfile?.displayName || rel?.peerName || `@${peerId}`,
         peerAvatar: isSaved ? '' : peerProfile?.avatarDataUrl || '',
         lastMessage,
         unreadCount: unreadMap.value[peerId] || 0,
         isSaved,
-        isPublic: false,
+        relationStatus: isSaved ? 'accepted' as const : rel?.status || 'none',
       };
     })
     .sort((a, b) => {
-      const aTime = a.lastMessage?.timestamp || 0;
-      const bTime = b.lastMessage?.timestamp || 0;
+      if (a.relationStatus === 'pending_in' && b.relationStatus !== 'pending_in') return -1;
+      if (b.relationStatus === 'pending_in' && a.relationStatus !== 'pending_in') return 1;
+      const aTime = a.lastMessage?.timestamp || relationsMap.value[a.peerId]?.updatedAt || 0;
+      const bTime = b.lastMessage?.timestamp || relationsMap.value[b.peerId]?.updatedAt || 0;
       if (aTime !== bTime) return bTime - aTime;
       return a.isSaved ? -1 : b.isSaved ? 1 : 0;
     });
-
-  return [publicSummary, ...privateEntries];
 });
 
 const activeMessages = computed<ChatMessage[]>(() => {
@@ -828,7 +991,7 @@ const activeMessages = computed<ChatMessage[]>(() => {
 });
 
 const totalUnread = computed(
-  () => publicUnread.value + Object.values(unreadMap.value).reduce((acc, n) => acc + n, 0)
+  () => Object.values(unreadMap.value).reduce((acc, n) => acc + n, 0)
 );
 
 function openPublicRoom() {
@@ -838,10 +1001,7 @@ function openPublicRoom() {
 }
 
 function openChatWithPeer(peerId: string) {
-  if (peerId === PUBLIC_ROOM_ID) {
-    openPublicRoom();
-    return;
-  }
+  if (peerId === PUBLIC_ROOM_ID) return;
   ensurePeerConversation(peerId);
   activePeerId.value = peerId;
   activeTab.value = 'chats';
@@ -857,13 +1017,14 @@ function sendChatMessage(
   const peerId = activePeerId.value;
   const isPublic = peerId === PUBLIC_ROOM_ID;
   const isSelf = peerId === currentUser.value.id;
+  if (isPublic) return;
+  if (!isSelf && !canCommunicateWith(peerId)) return;
 
   const msg: ChatMessage = {
     id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     fromId: currentUser.value.id,
     toId: peerId,
     senderName: currentUser.value.displayName,
-    senderAvatar: currentUser.value.avatarDataUrl,
     isPublic,
     kind,
     text,
@@ -896,21 +1057,19 @@ function sendChatMessage(
   if (!isSelf) {
     // Instant delivery + retained persistent cloud backup for recipient
     realtime.publishHistoryMessage(peerId, msg);
+    const lightProfile: UserProfile = { ...currentUser.value, avatarDataUrl: '' };
     realtime.sendInboxPacket(peerId, {
       type: 'message',
       message: msg,
-      senderProfile: currentUser.value,
+      senderProfile: lightProfile,
     });
   }
 }
 
 function handleTypingEmit(isTyping: boolean) {
   if (!currentUser.value || !activePeerId.value) return;
-  if (activePeerId.value === PUBLIC_ROOM_ID) {
-    realtime.publishPublicTyping(currentUser.value.id, currentUser.value.displayName, isTyping);
-    return;
-  }
-  if (activePeerId.value !== currentUser.value.id) {
+  if (activePeerId.value === PUBLIC_ROOM_ID) return;
+  if (activePeerId.value !== currentUser.value.id && canCommunicateWith(activePeerId.value)) {
     realtime.sendInboxPacket(activePeerId.value, {
       type: 'typing',
       fromId: currentUser.value.id,
@@ -923,20 +1082,7 @@ function handleTypingEmit(isTyping: boolean) {
 function handleReaction(messageId: string, emoji: string) {
   if (!currentUser.value || !activePeerId.value) return;
   const peerId = activePeerId.value;
-
-  if (peerId === PUBLIC_ROOM_ID) {
-    const idx = publicMessages.value.findIndex((m) => m.id === messageId);
-    if (idx < 0) return;
-    const next = [...publicMessages.value];
-    next[idx] = {
-      ...next[idx],
-      reactions: { ...(next[idx].reactions || {}), [currentUser.value.id]: emoji },
-    };
-    publicMessages.value = next;
-    persistPublic();
-    realtime.publishPublicReaction(messageId, currentUser.value.id, emoji);
-    return;
-  }
+  if (peerId === PUBLIC_ROOM_ID || (peerId !== currentUser.value.id && !canCommunicateWith(peerId))) return;
 
   const list = chatsMap.value[peerId] || [];
   chatsMap.value = {
@@ -1014,7 +1160,7 @@ function wireVoiceEngine(targetPeerId: string, callId: string) {
 }
 
 async function startVoiceCall(peerId: string) {
-  if (!currentUser.value || peerId === currentUser.value.id || peerId === PUBLIC_ROOM_ID) return;
+  if (!currentUser.value || peerId === currentUser.value.id || !canCommunicateWith(peerId)) return;
   const peer = directory.value[peerId];
   const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   callState.value = {
@@ -1059,6 +1205,17 @@ async function startVoiceCall(peerId: string) {
 async function handleIncomingRTCSignal(signal: RTCSignalPacket) {
   if (!currentUser.value) return;
   if (signal.kind === 'offer' && signal.sdp) {
+    if (!canCommunicateWith(signal.fromId)) {
+      realtime.sendRTCSignal(signal.fromId, {
+        kind: 'reject',
+        callId: signal.callId,
+        fromId: currentUser.value.id,
+        toId: signal.fromId,
+        reason: 'blocked',
+        timestamp: Date.now(),
+      });
+      return;
+    }
     if (callState.value.phase !== 'idle') {
       realtime.sendRTCSignal(signal.fromId, {
         kind: 'reject',
@@ -1310,7 +1467,7 @@ onUnmounted(() => {
     <!-- Main Responsive Messenger Shell -->
     <div
       v-else
-      class="h-screen flex flex-col bg-slate-50 dark:bg-[#080C14] text-slate-900 dark:text-slate-100 overflow-hidden"
+      class="app-viewport flex flex-col bg-slate-50 dark:bg-[#080C14] text-slate-900 dark:text-slate-100 overflow-hidden"
     >
       <!-- Mobile Compact Sticky Header (52px) when NOT inside an open mobile chat -->
       <header
@@ -1380,22 +1537,7 @@ onUnmounted(() => {
               <Crown class="w-6 h-6" />
             </div>
             <nav class="flex flex-col items-center gap-2">
-              <button
-                type="button"
-                @click="openPublicRoom"
-                class="relative w-12 h-12 rounded-2xl flex items-center justify-center transition"
-                :class="activeTab === 'chats' && activePeerId === PUBLIC_ROOM_ID ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
-                :aria-label="t.tabPublic"
-                :title="t.publicRoomTitle"
-              >
-                <Globe class="w-5 h-5" />
-                <span
-                  v-if="publicUnread > 0"
-                  class="absolute top-1.5 end-1.5 min-w-[18px] h-[18px] px-1 rounded-full accent-bg text-[10px] font-bold flex items-center justify-center"
-                >
-                  {{ publicUnread }}
-                </span>
-              </button>
+
               <button
                 type="button"
                 @click="activeTab = 'chats'"
@@ -1423,11 +1565,17 @@ onUnmounted(() => {
               <button
                 type="button"
                 @click="activeTab = 'people'"
-                class="w-12 h-12 rounded-2xl flex items-center justify-center transition"
+                class="relative w-12 h-12 rounded-2xl flex items-center justify-center transition"
                 :class="activeTab === 'people' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
                 :aria-label="t.tabPeople"
               >
                 <Users class="w-5 h-5" />
+                <span
+                  v-if="incomingRequestsCount > 0"
+                  class="absolute top-1.5 end-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center"
+                >
+                  {{ incomingRequestsCount }}
+                </span>
               </button>
               <button
                 type="button"
@@ -1465,7 +1613,7 @@ onUnmounted(() => {
         <!-- Desktop Sidebar List OR Active Mobile Tab -->
         <aside
           v-if="activeTab === 'chats'"
-          class="w-full md:w-80 lg:w-96 shrink-0 bg-white dark:bg-[#111827]/95 border-e border-slate-200 dark:border-white/[0.08] flex-col"
+          class="w-full md:w-80 lg:w-96 flex-1 md:flex-none min-h-0 shrink-0 bg-white dark:bg-[#111827]/95 border-e border-slate-200 dark:border-white/[0.08] flex-col overflow-hidden"
           :class="activePeerId ? 'hidden md:flex' : 'flex'"
         >
           <div class="hidden md:flex items-center justify-between px-4 h-14 border-b border-slate-200 dark:border-white/[0.08]">
@@ -1486,7 +1634,6 @@ onUnmounted(() => {
             :presence-map="presenceMap"
             :typing-map="typingMap"
             :directory="directory"
-            :public-typing-label="publicTypingLabel"
             @select-peer="openChatWithPeer"
             @open-direct-id="openChatWithPeer"
           />
@@ -1508,9 +1655,7 @@ onUnmounted(() => {
               :is-typing="!!typingMap[activePeerId]"
               :messages="activeMessages"
               :directory="directory"
-              :online-count="onlineCount"
-              :member-count="memberCount"
-              :public-typing-label="publicTypingLabel"
+              :relation-status="getRelationStatus(activePeerId)"
               :wallpaper-url="chatWallpaperUrl"
               :wallpaper-dim="settings.wallpaperDim ?? 35"
               @back="activePeerId = null"
@@ -1524,6 +1669,10 @@ onUnmounted(() => {
               @delete-msg="handleDeleteMessage"
               @update-wallpaper="handleUpdateWallpaper"
               @update-wallpaper-dim="(d) => handleUpdateSettings({ ...settings, wallpaperDim: d })"
+              @send-request="activePeerId && sendChatRequest(activePeerId)"
+              @accept-request="activePeerId && acceptChatRequest(activePeerId)"
+              @reject-block="activePeerId && rejectAndBlockUser(activePeerId)"
+              @unblock="activePeerId && unblockUser(activePeerId)"
             />
             <div v-else class="flex-1 flex flex-col items-center justify-center p-8 text-center">
               <div class="w-16 h-16 rounded-2xl accent-soft-bg accent-text flex items-center justify-center mb-4">
@@ -1535,11 +1684,11 @@ onUnmounted(() => {
               </p>
               <button
                 type="button"
-                @click="openPublicRoom"
+                @click="activeTab = 'people'"
                 class="mt-5 px-5 py-2.5 rounded-xl accent-bg text-xs font-bold flex items-center gap-2 hover:opacity-90"
               >
-                <Globe class="w-4 h-4" />
-                <span>{{ t.publicRoomTitle }}</span>
+                <Users class="w-4 h-4" />
+                <span>{{ t.searchUserTitle }}</span>
               </button>
             </div>
           </template>
@@ -1557,8 +1706,13 @@ onUnmounted(() => {
             :current-user="currentUser"
             :directory="directory"
             :presence-map="presenceMap"
+            :relations-map="relationsMap"
             @chat-peer="openChatWithPeer"
             @call-peer="startVoiceCall"
+            @send-request="sendChatRequest"
+            @accept-request="acceptChatRequest"
+            @reject-block="rejectAndBlockUser"
+            @unblock="unblockUser"
           />
 
           <SettingsPane
@@ -1578,38 +1732,23 @@ onUnmounted(() => {
         </main>
       </div>
 
-      <!-- Mobile Fixed Bottom Navigation Bar (5 tabs incl. 1-tap Public Room) -->
+      <!-- Mobile Bottom Navigation Bar (4 tabs, always anchored inside 100dvh viewport) -->
       <nav
         v-if="!(activeTab === 'chats' && activePeerId)"
-        class="md:hidden shrink-0 h-14 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-xl border-t border-slate-200 dark:border-white/[0.08] grid grid-cols-5 items-center pb-safe"
+        class="md:hidden shrink-0 z-30 min-h-[58px] bg-white/95 dark:bg-[#111827]/95 backdrop-blur-xl border-t border-slate-200 dark:border-white/[0.08] grid grid-cols-4 items-center pb-safe"
         aria-label="Mobile bottom navigation"
       >
         <button
           type="button"
-          @click="openPublicRoom"
-          class="relative h-full flex flex-col items-center justify-center gap-0.5"
-          :class="activeTab === 'chats' && activePeerId === PUBLIC_ROOM_ID ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
-        >
-          <Globe class="w-5 h-5" />
-          <span class="text-[10px] font-bold">{{ t.tabPublic }}</span>
-          <span
-            v-if="publicUnread > 0"
-            class="absolute top-1.5 end-3 min-w-[16px] h-4 px-1 rounded-full accent-bg text-[9px] font-bold flex items-center justify-center"
-          >
-            {{ publicUnread }}
-          </span>
-        </button>
-        <button
-          type="button"
           @click="activeTab = 'chats'; activePeerId = null"
-          class="relative h-full flex flex-col items-center justify-center gap-0.5"
-          :class="activeTab === 'chats' && activePeerId !== PUBLIC_ROOM_ID ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
+          class="relative h-full py-1.5 flex flex-col items-center justify-center gap-0.5"
+          :class="activeTab === 'chats' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
         >
           <MessageCircle class="w-5 h-5" />
           <span class="text-[10px] font-bold">{{ t.tabChats }}</span>
           <span
             v-if="totalUnread > 0"
-            class="absolute top-1.5 end-3 min-w-[16px] h-4 px-1 rounded-full accent-bg text-[9px] font-bold flex items-center justify-center"
+            class="absolute top-1 end-4 min-w-[16px] h-4 px-1 rounded-full accent-bg text-[9px] font-bold flex items-center justify-center"
           >
             {{ totalUnread }}
           </span>
@@ -1617,7 +1756,7 @@ onUnmounted(() => {
         <button
           type="button"
           @click="activeTab = 'calls'"
-          class="h-full flex flex-col items-center justify-center gap-0.5"
+          class="h-full py-1.5 flex flex-col items-center justify-center gap-0.5"
           :class="activeTab === 'calls' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
         >
           <Phone class="w-5 h-5" />
@@ -1626,11 +1765,17 @@ onUnmounted(() => {
         <button
           type="button"
           @click="activeTab = 'people'"
-          class="h-full flex flex-col items-center justify-center gap-0.5"
+          class="relative h-full py-1.5 flex flex-col items-center justify-center gap-0.5"
           :class="activeTab === 'people' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
         >
           <Users class="w-5 h-5" />
           <span class="text-[10px] font-bold">{{ t.tabPeople }}</span>
+          <span
+            v-if="incomingRequestsCount > 0"
+            class="absolute top-1 end-4 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center"
+          >
+            {{ incomingRequestsCount }}
+          </span>
         </button>
         <button
           type="button"

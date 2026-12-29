@@ -96,6 +96,29 @@ export interface RTCSignalPacket {
   timestamp: number;
 }
 
+export type RelationStatus =
+  | 'none'
+  | 'pending_out'
+  | 'pending_in'
+  | 'accepted'
+  | 'blocked_by_me'
+  | 'blocked_by_peer';
+
+export interface RelationRecord {
+  peerId: string;
+  status: RelationStatus;
+  updatedAt: number;
+  peerName?: string;
+}
+
+export interface RelationWirePacket {
+  fromId: string;
+  toId: string;
+  status: 'pending' | 'accepted' | 'blocked' | 'unblocked';
+  fromName?: string;
+  timestamp: number;
+}
+
 export type InboxWirePacket =
   | {
       type: 'message';
@@ -121,6 +144,10 @@ export type InboxWirePacket =
       fromId: string;
       toId: string;
       emoji: string;
+    }
+  | {
+      type: 'relation';
+      payload: RelationWirePacket;
     };
 
 export type AuditEventType = 'visit' | 'register' | 'login' | 'admin_fail';

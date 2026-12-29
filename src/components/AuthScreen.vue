@@ -244,7 +244,7 @@ async function handleSubmit() {
         <h1 class="text-3xl sm:text-5xl font-extrabold leading-tight tracking-tight" style="text-wrap: balance;">
           {{
             lang === 'fa'
-              ? 'گفتگو در صفحه عمومی و تماس صوتی زنده با هویت اختصاصی شما'
+              ? 'پیام‌رسان خصوصی با درخواست گفتگو و تماس صوتی زنده با آیدی اختصاصی شما'
               : 'Public Feed, Live Voice & Persistent Messaging Without a Phone Number'
           }}
         </h1>

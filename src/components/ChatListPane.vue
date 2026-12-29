@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Search, Plus, MessageSquarePlus, Globe } from 'lucide-vue-next';
+import { Search, Plus, MessageSquarePlus, Clock, Ban, UserPlus } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import { formatClockTime, normalizeUserId } from '../services/crypto';
 import { COPY } from '../services/i18n';
-import { PUBLIC_ROOM_ID, type AppLang, type ChatMessage, type PresenceInfo, type UserProfile } from '../types/chat';
+import {
+  PUBLIC_ROOM_ID,
+  type AppLang,
+  type ChatMessage,
+  type PresenceInfo,
+  type RelationStatus,
+  type UserProfile,
+} from '../types/chat';
 
 export interface ConversationSummary {
   peerId: string;
@@ -13,7 +20,7 @@ export interface ConversationSummary {
   lastMessage?: ChatMessage;
   unreadCount: number;
   isSaved: boolean;
-  isPublic?: boolean;
+  relationStatus?: RelationStatus;
 }
 
 const props = defineProps<{
@@ -24,7 +31,6 @@ const props = defineProps<{
   presenceMap: Record<string, PresenceInfo>;
   typingMap: Record<string, boolean>;
   directory: Record<string, UserProfile>;
-  publicTypingLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -46,16 +52,20 @@ const filteredConversations = computed(() => {
 });
 
 const matchingDirectoryUsers = computed(() => {
-  const q = normalizeUserId(searchQuery.value);
-  if (!q) return [];
+  const raw = searchQuery.value.trim();
+  if (raw.length < 2) return [];
+  const lower = raw.toLowerCase();
+  const q = normalizeUserId(raw);
   const existing = new Set(props.conversations.map((c) => c.peerId));
-  return Object.values(props.directory).filter(
-    (u) =>
-      u.id !== props.currentUser.id &&
-      u.id !== PUBLIC_ROOM_ID &&
-      !existing.has(u.id) &&
-      (u.id.includes(q) || u.displayName.toLowerCase().includes(searchQuery.value.trim().toLowerCase()))
-  );
+  return Object.values(props.directory)
+    .filter(
+      (u) =>
+        u.id !== props.currentUser.id &&
+        u.id !== PUBLIC_ROOM_ID &&
+        !existing.has(u.id) &&
+        ((q.length >= 2 && u.id.includes(q)) || u.displayName.toLowerCase().includes(lower))
+    )
+    .slice(0, 12);
 });
 
 function handleDirectAdd() {
@@ -67,26 +77,29 @@ function handleDirectAdd() {
 }
 
 function getPreview(conv: ConversationSummary): string {
-  if (conv.isPublic && props.publicTypingLabel) return props.publicTypingLabel;
+  if (!conv.isSaved) {
+    if (conv.relationStatus === 'pending_in') return t.value.newRequestPreview;
+    if (conv.relationStatus === 'pending_out') return t.value.sentRequestPreview;
+    if (conv.relationStatus === 'blocked_by_me' || conv.relationStatus === 'blocked_by_peer') {
+      return t.value.blockedPreview;
+    }
+  }
   if (props.typingMap[conv.peerId]) return t.value.typing;
   if (!conv.lastMessage) {
-    if (conv.isPublic) return t.value.publicRoomSub;
     return conv.isSaved ? t.value.savedSub : `@${conv.peerId}`;
   }
-  const prefix =
-    conv.isPublic && conv.lastMessage.senderName ? `${conv.lastMessage.senderName}: ` : '';
-  if (conv.lastMessage.kind === 'voice') return `${prefix}🎤 ${t.value.voiceNote}`;
-  if (conv.lastMessage.kind === 'image') return `${prefix}📷 ${t.value.photoNote}`;
-  return `${prefix}${conv.lastMessage.text}`;
+  if (conv.lastMessage.kind === 'voice') return `🎤 ${t.value.voiceNote}`;
+  if (conv.lastMessage.kind === 'image') return `📷 ${t.value.photoNote}`;
+  return conv.lastMessage.text;
 }
 </script>
 
 <template>
-  <div class="flex flex-col h-full">
+  <div class="flex flex-col h-full min-h-0">
     <!-- Search & New Chat Bar -->
-    <div class="p-3 border-b border-slate-200/80 dark:border-slate-800/80 space-y-2">
+    <div class="shrink-0 p-3 border-b border-slate-200/80 dark:border-slate-800/80 space-y-2">
       <div class="flex items-center gap-2">
-        <div class="relative flex-1">
+        <div class="relative flex-1 min-w-0">
           <Search class="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none" />
           <input
             v-model="searchQuery"
@@ -124,7 +137,7 @@ function getPreview(conv: ConversationSummary): string {
     </div>
 
     <!-- Conversation Rows -->
-    <div class="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60">
+    <div class="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60 pb-4">
       <button
         v-for="conv in filteredConversations"
         :key="conv.peerId"
@@ -137,18 +150,11 @@ function getPreview(conv: ConversationSummary): string {
             : 'hover:bg-slate-100/70 dark:hover:bg-white/[0.03]'
         "
       >
-        <div
-          v-if="conv.isPublic"
-          class="w-11 h-11 rounded-full shrink-0 accent-bg flex items-center justify-center shadow-sm ring-1 ring-black/10 dark:ring-white/15"
-        >
-          <Globe class="w-5 h-5" />
-        </div>
         <AvatarBadge
-          v-else
           :name="conv.peerName"
           :avatar="conv.peerAvatar"
           :is-saved="conv.isSaved"
-          :show-presence="!conv.isSaved"
+          :show-presence="!conv.isSaved && conv.relationStatus === 'accepted'"
           :online="!!presenceMap[conv.peerId]?.online"
         />
         <div class="flex-1 min-w-0">
@@ -156,10 +162,24 @@ function getPreview(conv: ConversationSummary): string {
             <p class="text-sm font-bold truncate flex items-center gap-1.5">
               <span class="truncate">{{ conv.peerName }}</span>
               <span
-                v-if="conv.isPublic"
-                class="text-[10px] font-bold px-1.5 py-0.5 rounded-md accent-soft-bg accent-text shrink-0"
+                v-if="!conv.isSaved && conv.relationStatus === 'pending_in'"
+                class="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-400 shrink-0 inline-flex items-center gap-1"
               >
-                {{ lang === 'fa' ? 'عمومی' : 'Global' }}
+                <UserPlus class="w-3 h-3" />
+                <span>{{ lang === 'fa' ? 'درخواست' : 'Request' }}</span>
+              </span>
+              <span
+                v-else-if="!conv.isSaved && conv.relationStatus === 'pending_out'"
+                class="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 text-slate-500 shrink-0 inline-flex items-center gap-1"
+              >
+                <Clock class="w-3 h-3" />
+                <span>{{ t.requestSentBadge }}</span>
+              </span>
+              <span
+                v-else-if="!conv.isSaved && (conv.relationStatus === 'blocked_by_me' || conv.relationStatus === 'blocked_by_peer')"
+                class="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-rose-500/10 text-rose-500 shrink-0 inline-flex items-center gap-1"
+              >
+                <Ban class="w-3 h-3" />
               </span>
             </p>
             <span v-if="conv.lastMessage" class="text-[11px] text-slate-400 font-mono-num shrink-0">
@@ -170,7 +190,7 @@ function getPreview(conv: ConversationSummary): string {
             <p
               class="text-xs truncate"
               :class="
-                typingMap[conv.peerId] || (conv.isPublic && publicTypingLabel)
+                typingMap[conv.peerId] || conv.relationStatus === 'pending_in'
                   ? 'accent-text font-semibold'
                   : 'text-slate-500 dark:text-slate-400'
               "
@@ -187,10 +207,10 @@ function getPreview(conv: ConversationSummary): string {
         </div>
       </button>
 
-      <!-- Global Directory search hits -->
+      <!-- Search-only matches (>= 2 chars) -->
       <template v-if="matchingDirectoryUsers.length > 0">
         <div class="px-3.5 py-2 text-[11px] font-bold text-slate-400 bg-slate-50 dark:bg-[#0B0F17]/60">
-          {{ t.peopleTitle }}
+          {{ t.searchUserTitle }}
         </div>
         <button
           v-for="user in matchingDirectoryUsers"
@@ -199,12 +219,7 @@ function getPreview(conv: ConversationSummary): string {
           @click="emit('select-peer', user.id)"
           class="w-full flex items-center gap-3 px-3.5 py-3 text-start hover:bg-slate-100/70 dark:hover:bg-white/[0.03] transition min-h-[64px]"
         >
-          <AvatarBadge
-            :name="user.displayName"
-            :avatar="user.avatarDataUrl"
-            :show-presence="true"
-            :online="!!presenceMap[user.id]?.online"
-          />
+          <AvatarBadge :name="user.displayName" :avatar="user.avatarDataUrl" />
           <div class="flex-1 min-w-0">
             <p class="text-sm font-bold truncate">{{ user.displayName }}</p>
             <p class="text-xs text-slate-500 font-latin truncate" dir="ltr">@{{ user.id }}</p>

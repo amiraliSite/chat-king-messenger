@@ -1,4 +1,4 @@
-import type { AuditEntry, CallRecord, ChatMessage, UserProfile } from '../types/chat';
+import type { AuditEntry, CallRecord, ChatMessage, RelationRecord, UserProfile } from '../types/chat';
 
 const DB_NAME = 'chatking_persistent_v1';
 const DB_VERSION = 1;
@@ -247,4 +247,19 @@ export async function loadWallpaperPersistent(): Promise<string> {
 
 export async function saveWallpaperPersistent(dataUrl: string): Promise<void> {
   await kvSet('chat_wallpaper_v1', dataUrl || '');
+}
+
+export async function loadRelationshipsPersistent(
+  userId: string
+): Promise<Record<string, RelationRecord>> {
+  const saved = await kvGet<Record<string, RelationRecord>>(`rels_${userId}`);
+  if (saved && typeof saved === 'object') return saved;
+  return {};
+}
+
+export async function saveRelationshipsPersistent(
+  userId: string,
+  rels: Record<string, RelationRecord>
+): Promise<void> {
+  await kvSet(`rels_${userId}`, JSON.parse(JSON.stringify(rels)));
 }
