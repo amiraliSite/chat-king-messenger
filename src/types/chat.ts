@@ -42,6 +42,9 @@ export interface ChatMessage {
   reactions?: Record<string, string>;
   timestamp: number;
   editedAt?: number;
+  pinned?: boolean;
+  ttlSec?: number;
+  expiresAt?: number;
   status: MessageStatus;
 }
 
@@ -53,6 +56,7 @@ export interface CallRecord {
   direction: 'outgoing' | 'incoming';
   outcome: 'answered' | 'missed' | 'declined';
   durationSec: number;
+  callType?: 'audio' | 'video';
   timestamp: number;
 }
 
@@ -64,6 +68,8 @@ export interface ActiveCallState {
   peerName: string;
   peerAvatar: string;
   direction: 'outgoing' | 'incoming';
+  callType: 'audio' | 'video';
+  cameraOff: boolean;
   phase: CallPhase;
   startedAt: number | null;
   durationSec: number;
@@ -86,6 +92,7 @@ export interface UserSettings {
 
 export interface RTCSignalPacket {
   kind: 'offer' | 'answer' | 'ice' | 'hangup' | 'reject';
+  callType?: 'audio' | 'video';
   callId: string;
   fromId: string;
   toId: string;
@@ -163,6 +170,13 @@ export type InboxWirePacket =
       messageId: string;
       fromId: string;
       toId: string;
+    }
+  | {
+      type: 'pin';
+      messageId: string;
+      fromId: string;
+      toId: string;
+      pinned: boolean;
     };
 
 export type AuditEventType = 'visit' | 'register' | 'login' | 'admin_fail';

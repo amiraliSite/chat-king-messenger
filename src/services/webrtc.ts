@@ -16,28 +16,42 @@ export class VoiceCallEngine {
   private analyserCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private spectrumTimer: number | null = null;
+  private currentFacing: 'user' | 'environment' = 'user';
+  private hasVideo = false;
 
   public onIceCandidate: ((candidate: RTCIceCandidateInit) => void) | null = null;
   public onConnectionEstablished: (() => void) | null = null;
   public onConnectionClosed: ((reason: string) => void) | null = null;
   public onSpectrum: ((bars: number[]) => void) | null = null;
+  public onLocalStream: ((stream: MediaStream | null) => void) | null = null;
+  public onRemoteStream: ((stream: MediaStream | null) => void) | null = null;
 
-  public async acquireMic(): Promise<MediaStream> {
+  public async acquireMedia(video = false): Promise<MediaStream> {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error('Microphone access requires HTTPS or a supported mobile browser.');
+      throw new Error('Microphone/camera access requires HTTPS or a supported mobile browser.');
     }
-    if (this.localStream) {
+    if (this.localStream && (!video || this.localStream.getVideoTracks().length > 0)) {
+      this.onLocalStream?.(this.localStream);
       return this.localStream;
     }
+    if (this.localStream) {
+      for (const t of this.localStream.getTracks()) t.stop();
+      this.localStream = null;
+    }
+    this.currentFacing = 'user';
+    this.hasVideo = video;
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
       },
-      video: false,
+      video: video
+        ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+        : false,
     });
     this.localStream = stream;
+    this.onLocalStream?.(stream);
     this.startLocalSpectrum(stream);
     return stream;
   }
@@ -150,6 +164,7 @@ export class VoiceCallEngine {
       }
       this.remoteAudio.srcObject = remoteStream;
       this.remoteAudio.play().catch(() => {});
+      this.onRemoteStream?.(remoteStream);
     };
 
     pc.onconnectionstatechange = () => {
@@ -165,16 +180,16 @@ export class VoiceCallEngine {
     return pc;
   }
 
-  public async createOffer(): Promise<RTCSessionDescriptionInit> {
-    await this.acquireMic();
+  public async createOffer(video = false): Promise<RTCSessionDescriptionInit> {
+    await this.acquireMedia(video);
     const pc = this.createPeerConnection();
-    const offer = await pc.createOffer({ offerToReceiveAudio: true });
+    const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: video });
     await pc.setLocalDescription(offer);
     return offer;
   }
 
-  public async acceptOffer(remoteOffer: RTCSessionDescriptionInit): Promise<RTCSessionDescriptionInit> {
-    await this.acquireMic();
+  public async acceptOffer(remoteOffer: RTCSessionDescriptionInit, video = false): Promise<RTCSessionDescriptionInit> {
+    await this.acquireMedia(video);
     const pc = this.createPeerConnection();
     await pc.setRemoteDescription(new RTCSessionDescription(remoteOffer));
     for (const cand of this.pendingCandidates) {
@@ -209,6 +224,38 @@ export class VoiceCallEngine {
     }
   }
 
+  public setCameraOff(off: boolean) {
+    if (!this.localStream) return;
+    for (const track of this.localStream.getVideoTracks()) {
+      track.enabled = !off;
+    }
+  }
+
+  public async switchCamera() {
+    if (!this.hasVideo || !this.localStream || !navigator.mediaDevices?.getUserMedia) return;
+    const nextFacing = this.currentFacing === 'user' ? 'environment' : 'user';
+    try {
+      const nextCam = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: nextFacing, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      const newTrack = nextCam.getVideoTracks()[0];
+      if (!newTrack) return;
+      const oldTrack = this.localStream.getVideoTracks()[0];
+      const sender = this.pc?.getSenders().find((s) => s.track?.kind === 'video');
+      if (sender) await sender.replaceTrack(newTrack);
+      if (oldTrack) {
+        oldTrack.stop();
+        this.localStream.removeTrack(oldTrack);
+      }
+      this.localStream.addTrack(newTrack);
+      this.currentFacing = nextFacing;
+      this.onLocalStream?.(this.localStream);
+    } catch {
+      // ignore if device only has one camera
+    }
+  }
+
   public setSpeakerBoost(boost: boolean) {
     if (this.remoteAudio) {
       this.remoteAudio.volume = boost ? 1.0 : 0.72;
@@ -240,6 +287,9 @@ export class VoiceCallEngine {
       this.remoteAudio.pause();
       this.remoteAudio.srcObject = null;
     }
+    this.hasVideo = false;
+    this.onLocalStream?.(null);
+    this.onRemoteStream?.(null);
     this.pendingCandidates = [];
   }
 }

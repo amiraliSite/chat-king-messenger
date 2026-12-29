@@ -21,7 +21,11 @@ import {
   Copy,
   Download,
   Pencil,
+  Pin,
+  PinOff,
+  Timer,
   UserPlus,
+  Video,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
@@ -38,6 +42,8 @@ const props = defineProps<{
   messages: ChatMessage[];
   directory?: Record<string, UserProfile>;
   relationStatus?: RelationStatus;
+  isChatPinned?: boolean;
+  timerSec?: number;
   wallpaperUrl?: string;
   wallpaperDim?: number;
 }>();
@@ -47,13 +53,16 @@ const emit = defineEmits<{
   (e: 'send-text', text: string, replyTo?: ChatMessage): void;
   (e: 'send-voice', dataUrl: string, durationSec: number): void;
   (e: 'send-image', dataUrl: string, caption: string): void;
-  (e: 'start-call'): void;
+  (e: 'start-call', callType: 'audio' | 'video'): void;
   (e: 'open-peer', peerId: string): void;
   (e: 'typing', isTyping: boolean): void;
   (e: 'react', messageId: string, emoji: string): void;
   (e: 'edit-msg', messageId: string, text: string): void;
   (e: 'delete-msg', messageId: string): void;
   (e: 'delete-chat'): void;
+  (e: 'toggle-pin-chat'): void;
+  (e: 'toggle-pin-msg', messageId: string): void;
+  (e: 'set-timer', ttlSec: number): void;
   (e: 'update-wallpaper', dataUrl: string): void;
   (e: 'update-wallpaper-dim', dim: number): void;
   (e: 'send-request'): void;
@@ -78,6 +87,71 @@ const draftText = ref('');
 const replyTarget = ref<ChatMessage | null>(null);
 const editTarget = ref<ChatMessage | null>(null);
 const confirmDeleteChat = ref(false);
+const showTimerMenu = ref(false);
+const highlightedMsgId = ref<string | null>(null);
+const voiceSpeeds = ref<Record<string, number>>({});
+const audioRefs = new Map<string, HTMLAudioElement>();
+let cancelRecordingFlag = false;
+
+const timerOptions = computed(() => [
+  { sec: 0, label: t.value.timerOff, short: '' },
+  { sec: 30, label: t.value.timer30s, short: '30s' },
+  { sec: 300, label: t.value.timer5m, short: '5m' },
+  { sec: 3600, label: t.value.timer1h, short: '1h' },
+  { sec: 86400, label: t.value.timer24h, short: '24h' },
+]);
+
+const activeTimerShort = computed(() => {
+  const found = timerOptions.value.find((o) => o.sec === (props.timerSec || 0));
+  return found?.short || '';
+});
+
+const pinnedMessage = computed(() => {
+  const pinned = props.messages.filter((m) => m.pinned);
+  return pinned.length > 0 ? pinned[pinned.length - 1] : null;
+});
+
+function formatTtlShort(sec?: number): string {
+  if (!sec) return '';
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.round(sec / 60)}m`;
+  if (sec < 86400) return `${Math.round(sec / 3600)}h`;
+  return `${Math.round(sec / 86400)}d`;
+}
+
+function setAudioEl(id: string, el: unknown) {
+  if (el instanceof HTMLAudioElement) {
+    audioRefs.set(id, el);
+    const rate = voiceSpeeds.value[id] || 1;
+    if (el.playbackRate !== rate) el.playbackRate = rate;
+  } else {
+    audioRefs.delete(id);
+  }
+}
+
+function cycleVoiceSpeed(id: string) {
+  const curr = voiceSpeeds.value[id] || 1;
+  const next = curr === 1 ? 1.5 : curr === 1.5 ? 2 : 1;
+  voiceSpeeds.value = { ...voiceSpeeds.value, [id]: next };
+  const el = audioRefs.get(id);
+  if (el) el.playbackRate = next;
+}
+
+function jumpToMessage(msgId: string) {
+  const el = document.getElementById(`ck-msg-${msgId}`);
+  if (!el) return;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  highlightedMsgId.value = msgId;
+  window.setTimeout(() => {
+    if (highlightedMsgId.value === msgId) highlightedMsgId.value = null;
+  }, 1600);
+}
+
+function cancelRecording() {
+  if (!mediaRecorder || mediaRecorder.state !== 'recording') return;
+  cancelRecordingFlag = true;
+  mediaRecorder.stop();
+}
 const nowTick = ref(Date.now());
 let clockTickTimer: number | null = window.setInterval(() => { nowTick.value = Date.now(); }, 30_000);
 
@@ -179,7 +253,7 @@ let lastTypingSentAt = 0;
 
 
 
-watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; editTarget.value = null; confirmDeleteChat.value = false; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
+watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; editTarget.value = null; confirmDeleteChat.value = false; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showTimerMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
 
 watch(
   () => [props.peerId, props.messages.length],
@@ -292,14 +366,21 @@ async function toggleRecording() {
     mediaRecorder.ondataavailable = (ev) => {
       if (ev.data.size > 0) recordChunks.push(ev.data);
     };
+    cancelRecordingFlag = false;
     mediaRecorder.onstop = () => {
       const duration = Math.max(1, recordSec.value);
+      const wasCanceled = cancelRecordingFlag;
+      cancelRecordingFlag = false;
       if (recordTimer) {
         window.clearInterval(recordTimer);
         recordTimer = null;
       }
       isRecording.value = false;
       stream.getTracks().forEach((tr) => tr.stop());
+      if (wasCanceled || recordChunks.length === 0) {
+        recordChunks = [];
+        return;
+      }
       const blob = new Blob(recordChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
       const reader = new FileReader();
       reader.onload = () => {
@@ -326,6 +407,7 @@ onUnmounted(() => {
   if (recordTimer) window.clearInterval(recordTimer);
   if (typingDebounce) window.clearTimeout(typingDebounce);
   if (mediaRecorder && mediaRecorder.state === 'recording') {
+    cancelRecordingFlag = true;
     mediaRecorder.stop();
   }
 });
@@ -398,6 +480,19 @@ onUnmounted(() => {
       </div>
 
       <div class="flex items-center gap-1.5 shrink-0">
+        <!-- Pin Chat Button -->
+        <button
+          type="button"
+          @click.stop="emit('toggle-pin-chat')"
+          class="min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center transition"
+          :class="isChatPinned ? 'accent-soft-bg accent-text' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'"
+          :aria-label="isChatPinned ? t.unpinChatBtn : t.pinChatBtn"
+          :title="isChatPinned ? t.unpinChatBtn : t.pinChatBtn"
+        >
+          <PinOff v-if="isChatPinned" class="w-4 h-4" />
+          <Pin v-else class="w-4 h-4" />
+        </button>
+
         <!-- Delete Whole Chat Button -->
         <button
           v-if="messages.length > 0"
@@ -460,17 +555,59 @@ onUnmounted(() => {
         <button
           v-if="!isSaved && canChat"
           type="button"
-          @click="emit('start-call')"
-          class="min-h-[42px] px-3.5 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
+          @click="emit('start-call', 'video')"
+          class="min-w-[38px] min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
+          :aria-label="t.videoCall"
+          :title="t.videoCall"
+        >
+          <Video class="w-4 h-4" />
+          <span class="hidden lg:inline">{{ t.videoCall }}</span>
+        </button>
+        <button
+          v-if="!isSaved && canChat"
+          type="button"
+          @click="emit('start-call', 'audio')"
+          class="min-w-[38px] min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
+          :aria-label="t.voiceCall"
+          :title="t.voiceCall"
         >
           <Phone class="w-4 h-4" />
-          <span class="hidden sm:inline">{{ t.voiceCall }}</span>
+          <span class="hidden lg:inline">{{ t.voiceCall }}</span>
         </button>
       </div>
     </header>
 
+    <!-- Sticky Pinned Message Banner -->
+    <div
+      v-if="pinnedMessage"
+      class="relative z-20 shrink-0 px-3.5 py-2 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2.5"
+    >
+      <button
+        type="button"
+        @click="jumpToMessage(pinnedMessage.id)"
+        class="flex items-center gap-2.5 min-w-0 flex-1 text-start"
+      >
+        <Pin class="w-4 h-4 accent-text shrink-0" />
+        <div class="min-w-0">
+          <p class="text-[10px] font-extrabold accent-text">{{ t.pinnedMessageLabel }}</p>
+          <p class="text-xs text-slate-700 dark:text-slate-200 truncate">
+            {{ pinnedMessage.text || (pinnedMessage.kind === 'voice' ? t.voiceNote : t.photoNote) }}
+          </p>
+        </div>
+      </button>
+      <button
+        v-if="canChat"
+        type="button"
+        @click="emit('toggle-pin-msg', pinnedMessage.id)"
+        class="min-w-[32px] min-h-[32px] rounded-lg flex items-center justify-center text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 shrink-0"
+        :aria-label="t.unpinMessageBtn"
+      >
+        <X class="w-4 h-4" />
+      </button>
+    </div>
+
     <!-- Message Stream -->
-    <div ref="scrollArea" class="relative z-10 flex-1 overflow-y-auto p-3 sm:p-5 space-y-3" @click="activeMenuMsgId = null; showWallpaperMenu = false">
+    <div ref="scrollArea" class="relative z-10 flex-1 overflow-y-auto p-3 sm:p-5 space-y-3" @click="activeMenuMsgId = null; showWallpaperMenu = false; showTimerMenu = false">
       <div v-if="messages.length === 0" class="h-full flex flex-col items-center justify-center text-center px-6 py-12">
         <AvatarBadge :name="peerName" :avatar="peerAvatar" size="xl" :is-saved="isSaved" />
         <p class="text-base font-bold mt-4" :class="wallpaperUrl ? 'text-white drop-shadow' : ''">{{ peerName }}</p>
@@ -496,8 +633,12 @@ onUnmounted(() => {
       <div
         v-for="msg in messages"
         :key="msg.id"
-        class="flex flex-col"
-        :class="msg.fromId === currentUser.id ? 'items-end' : 'items-start'"
+        :id="`ck-msg-${msg.id}`"
+        class="flex flex-col rounded-2xl transition-all duration-300"
+        :class="[
+          msg.fromId === currentUser.id ? 'items-end' : 'items-start',
+          highlightedMsgId === msg.id ? 'ring-2 ring-amber-400 bg-amber-400/10 p-1' : '',
+        ]"
       >
 
 
@@ -526,10 +667,18 @@ onUnmounted(() => {
             class="rounded-xl max-h-64 w-auto object-cover mb-1.5"
           />
 
-          <!-- Voice attachment -->
-          <div v-if="msg.kind === 'voice' && msg.mediaDataUrl" class="flex items-center gap-2 py-1 min-w-[210px]">
-            <audio :src="msg.mediaDataUrl" controls class="h-8 max-w-[230px]" />
-            <span v-if="msg.voiceDurationSec" class="text-[11px] font-mono-num opacity-80 shrink-0">
+          <!-- Voice attachment with 1x / 1.5x / 2x speed control -->
+          <div v-if="msg.kind === 'voice' && msg.mediaDataUrl" class="flex items-center gap-2 py-1 min-w-[220px]">
+            <audio :ref="(el) => setAudioEl(msg.id, el)" :src="msg.mediaDataUrl" controls class="h-8 max-w-[205px]" />
+            <button
+              type="button"
+              @click.stop="cycleVoiceSpeed(msg.id)"
+              class="min-w-[34px] h-7 px-1.5 rounded-lg bg-black/15 dark:bg-white/15 text-[10px] font-mono-num font-bold shrink-0 hover:opacity-90"
+              aria-label="Playback speed"
+            >
+              {{ voiceSpeeds[msg.id] || 1 }}x
+            </button>
+            <span v-if="msg.voiceDurationSec" class="text-[10px] font-mono-num opacity-80 shrink-0">
               {{ formatDuration(msg.voiceDurationSec) }}
             </span>
           </div>
@@ -541,6 +690,10 @@ onUnmounted(() => {
 
           <!-- Meta row -->
           <div class="flex items-center justify-end gap-1.5 mt-1 text-[10px] opacity-75">
+            <Pin v-if="msg.pinned" class="w-3 h-3 opacity-85" />
+            <span v-if="msg.ttlSec" class="inline-flex items-center gap-0.5 text-[9px] font-mono-num opacity-85">
+              <Timer class="w-3 h-3" />{{ formatTtlShort(msg.ttlSec) }}
+            </span>
             <span v-if="msg.editedAt" class="text-[9px] font-semibold opacity-85">{{ t.editedBadge }}</span>
             <span class="font-mono-num">{{ formatClockTime(msg.timestamp, lang) }}</span>
             <template v-if="msg.fromId === currentUser.id">
@@ -595,6 +748,18 @@ onUnmounted(() => {
             aria-label="Reply"
           >
             <Reply class="w-4 h-4" />
+          </button>
+          <button
+            v-if="canChat"
+            type="button"
+            @click="emit('toggle-pin-msg', msg.id); activeMenuMsgId = null"
+            class="w-8 h-8 rounded-lg hover:bg-slate-100 dark:hover:bg-white/10 flex items-center justify-center"
+            :class="msg.pinned ? 'accent-text' : ''"
+            :aria-label="msg.pinned ? t.unpinMessageBtn : t.pinMessageBtn"
+            :title="msg.pinned ? t.unpinMessageBtn : t.pinMessageBtn"
+          >
+            <PinOff v-if="msg.pinned" class="w-4 h-4" />
+            <Pin v-else class="w-4 h-4" />
           </button>
           <button
             v-if="canEditMessage(msg)"
@@ -731,19 +896,62 @@ onUnmounted(() => {
       @submit.prevent="submitText"
       class="relative z-20 shrink-0 p-2.5 sm:p-3 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 pb-safe"
     >
-      <!-- Photo Upload -->
-      <label class="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0">
+      <!-- Photo Upload (hidden while recording to keep mobile bar roomy) -->
+      <label
+        v-if="!isRecording"
+        class="min-w-[40px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0"
+      >
         <ImageIcon class="w-5 h-5" />
         <input type="file" accept="image/*" class="hidden" @change="handleImagePick" />
       </label>
 
-      <!-- Input or Recording Timer -->
-      <div v-if="isRecording" class="flex-1 min-h-[44px] px-3.5 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-between">
-        <span class="text-xs font-bold flex items-center gap-2">
-          <span class="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse" />
-          <span>{{ lang === 'fa' ? 'در حال ضبط پیام صوتی...' : 'Recording voice...' }}</span>
+      <!-- Disappearing Message Timer Picker -->
+      <div v-if="!isRecording" class="relative shrink-0">
+        <button
+          type="button"
+          @click.stop="showTimerMenu = !showTimerMenu"
+          class="min-w-[40px] min-h-[42px] px-1 rounded-xl flex items-center justify-center gap-0.5 transition"
+          :class="timerSec ? 'accent-soft-bg accent-text font-bold' : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5'"
+          :aria-label="t.timerLabel"
+          :title="t.timerLabel"
+        >
+          <Timer class="w-4 h-4" />
+          <span v-if="activeTimerShort" class="text-[9px] font-mono-num">{{ activeTimerShort }}</span>
+        </button>
+        <div
+          v-if="showTimerMenu"
+          @click.stop
+          class="absolute bottom-14 start-0 w-44 rounded-2xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-700 shadow-2xl p-2 space-y-1 z-40"
+        >
+          <p class="text-[10px] font-extrabold text-slate-400 px-2 pt-1 pb-0.5">{{ t.timerLabel }}</p>
+          <button
+            v-for="opt in timerOptions"
+            :key="opt.sec"
+            type="button"
+            @click="emit('set-timer', opt.sec); showTimerMenu = false"
+            class="w-full min-h-[36px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition"
+            :class="(timerSec || 0) === opt.sec ? 'accent-bg' : 'hover:bg-slate-100 dark:hover:bg-white/10'"
+          >
+            <span>{{ opt.label }}</span>
+            <Check v-if="(timerSec || 0) === opt.sec" class="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <!-- Input OR Recording Timer with Cancel Button -->
+      <div v-if="isRecording" class="flex-1 min-h-[44px] px-3 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-between gap-2">
+        <span class="text-xs font-bold flex items-center gap-2 min-w-0 truncate">
+          <span class="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+          <span class="font-mono-num">{{ formatDuration(recordSec) }}</span>
         </span>
-        <span class="text-xs font-mono-num font-bold">{{ formatDuration(recordSec) }}</span>
+        <button
+          type="button"
+          @click="cancelRecording"
+          class="min-h-[32px] px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-500 text-xs font-bold flex items-center gap-1 shrink-0"
+        >
+          <Trash2 class="w-3.5 h-3.5" />
+          <span>{{ t.cancelVoice }}</span>
+        </button>
       </div>
       <input
         v-else
@@ -870,7 +1078,7 @@ onUnmounted(() => {
               <div class="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  @click="showProfileModal = false; emit('start-call')"
+                  @click="showProfileModal = false; emit('start-call', 'audio')"
                   class="min-h-[42px] px-3 rounded-xl accent-bg text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-95"
                 >
                   <Phone class="w-4 h-4" />
@@ -878,13 +1086,21 @@ onUnmounted(() => {
                 </button>
                 <button
                   type="button"
-                  @click="showProfileModal = false; emit('reject-block')"
-                  class="min-h-[42px] px-3 rounded-xl bg-rose-500/10 text-rose-500 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-rose-500/20"
+                  @click="showProfileModal = false; emit('start-call', 'video')"
+                  class="min-h-[42px] px-3 rounded-xl accent-soft-bg accent-text text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-90"
                 >
-                  <Ban class="w-4 h-4" />
-                  <span>{{ t.blockUserBtn }}</span>
+                  <Video class="w-4 h-4" />
+                  <span>{{ t.videoCall }}</span>
                 </button>
               </div>
+              <button
+                type="button"
+                @click="showProfileModal = false; emit('reject-block')"
+                class="w-full min-h-[40px] px-3 rounded-xl bg-rose-500/10 text-rose-500 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-rose-500/20"
+              >
+                <Ban class="w-4 h-4" />
+                <span>{{ t.blockUserBtn }}</span>
+              </button>
             </template>
 
             <template v-else-if="effectiveRelation === 'pending_in'">

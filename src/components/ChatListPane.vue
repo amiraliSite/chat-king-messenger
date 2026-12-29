@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Search, Plus, MessageSquarePlus, Clock, Ban, UserPlus } from 'lucide-vue-next';
+import { Search, Plus, MessageSquarePlus, Clock, Ban, UserPlus, Pin } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import { formatClockTime, normalizeUserId } from '../services/crypto';
 import { COPY } from '../services/i18n';
@@ -20,6 +20,7 @@ export interface ConversationSummary {
   lastMessage?: ChatMessage;
   unreadCount: number;
   isSaved: boolean;
+  isPinned?: boolean;
   relationStatus?: RelationStatus;
 }
 
@@ -182,8 +183,10 @@ function getPreview(conv: ConversationSummary): string {
                 <Ban class="w-3 h-3" />
               </span>
             </p>
-            <span v-if="conv.lastMessage" class="text-[11px] text-slate-400 font-mono-num shrink-0">
-              {{ formatClockTime(conv.lastMessage.timestamp, lang) }}
+            <span class="flex items-center gap-1 shrink-0">
+              <Pin v-if="conv.isPinned" class="w-3.5 h-3.5 accent-text" />
+              <span v-if="conv.lastMessage" class="text-[11px] text-slate-400 font-mono-num">
+              {{ formatClockTime(conv.lastMessage.timestamp, lang) }}</span>
             </span>
           </div>
           <div class="flex items-center justify-between gap-2 mt-0.5">

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { Crown, MessageCircle, Phone, Settings, Users, Smartphone, X } from 'lucide-vue-next';
 import AdminVault from './components/AdminVault.vue';
 import AuthScreen from './components/AuthScreen.vue';
@@ -24,15 +24,19 @@ import {
   loadAllProfilesPersistent,
   loadAuditPersistent,
   loadCallsPersistent,
+  loadChatTimersPersistent,
   loadChatsPersistent,
+  loadPinnedChatsPersistent,
   loadPublicMessagesPersistent,
   loadRelationshipsPersistent,
   loadWallpaperPersistent,
   loadUnreadPersistent,
   saveAuditPersistent,
   saveCallsPersistent,
+  saveChatTimersPersistent,
   saveChatsPersistent,
   saveProfilePersistent,
+  savePinnedChatsPersistent,
   savePublicMessagesPersistent,
   saveRelationshipsPersistent,
   saveWallpaperPersistent,
@@ -397,6 +401,11 @@ const unreadMap = ref<Record<string, number>>({});
 const seenCursors = ref<Record<string, number>>({});
 const chatWallpaperUrl = ref<string>('');
 const relationsMap = ref<Record<string, RelationRecord>>({});
+const pinnedChatIds = ref<string[]>([]);
+const chatTimersMap = ref<Record<string, number>>({});
+const localCallStream = shallowRef<MediaStream | null>(null);
+const remoteCallStream = shallowRef<MediaStream | null>(null);
+let expiryTimer: number | null = null;
 const callsLog = ref<CallRecord[]>([]);
 const auditEntries = ref<AuditEntry[]>(loadAuditLogSync());
 const connectionState = ref<ConnectionState>('connecting');
@@ -418,6 +427,8 @@ const callState = ref<ActiveCallState>({
   peerName: '',
   peerAvatar: '',
   direction: 'outgoing',
+  callType: 'audio',
+  cameraOff: false,
   phase: 'idle',
   startedAt: null,
   durationSec: 0,
@@ -507,14 +518,18 @@ async function checkSecretRoute() {
 }
 
 async function loadAccountData(userId: string) {
-  const [savedChats, savedUnread, savedCalls, savedPub, savedRels] = await Promise.all([
+  const [savedChats, savedUnread, savedCalls, savedPub, savedRels, savedPins, savedTimers] = await Promise.all([
     loadChatsPersistent(userId),
     loadUnreadPersistent(userId),
     loadCallsPersistent(userId),
     loadPublicMessagesPersistent(),
     loadRelationshipsPersistent(userId),
+    loadPinnedChatsPersistent(userId),
+    loadChatTimersPersistent(userId),
   ]);
   relationsMap.value = savedRels;
+  pinnedChatIds.value = savedPins;
+  chatTimersMap.value = savedTimers;
 
   const mergedChats: Record<string, ChatMessage[]> = { ...savedChats };
   if (!mergedChats[userId]) mergedChats[userId] = [];
@@ -578,6 +593,7 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
   const myId = currentUser.value.id;
   const peerId = msg.fromId === myId ? msg.toId : msg.fromId;
   if (!peerId || peerId === PUBLIC_ROOM_ID) return;
+  if (msg.expiresAt && Date.now() >= msg.expiresAt) return;
 
   if (msg.fromId !== myId) {
     setPeerTyping(msg.fromId, false);
@@ -898,6 +914,16 @@ function setupRealtime(userId: string) {
         nextList[idx] = { ...target, text: packet.text, editedAt: packet.editedAt };
         chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
         persistChats();
+      } else if (packet.type === 'pin') {
+        if (packet.fromId !== currentUser.value.id && !canCommunicateWith(packet.fromId)) return;
+        const peerId = packet.fromId === currentUser.value.id ? packet.toId : packet.fromId;
+        const list = chatsMap.value[peerId];
+        if (!list) return;
+        chatsMap.value = {
+          ...chatsMap.value,
+          [peerId]: list.map((m) => (m.id === packet.messageId ? { ...m, pinned: packet.pinned } : m)),
+        };
+        persistChats();
       } else if (packet.type === 'delete') {
         const peerId = packet.fromId === currentUser.value.id ? packet.toId : packet.fromId;
         const list = chatsMap.value[peerId];
@@ -962,6 +988,8 @@ function handleLogout() {
   activePeerId.value = null;
   seenCursors.value = {};
   relationsMap.value = {};
+  pinnedChatIds.value = [];
+  chatTimersMap.value = {};
   setupRealtime('');
 }
 
@@ -1004,10 +1032,13 @@ const conversations = computed<ConversationSummary[]>(() => {
         lastMessage,
         unreadCount: unreadMap.value[peerId] || 0,
         isSaved,
+        isPinned: pinnedChatIds.value.includes(peerId),
         relationStatus: isSaved ? 'accepted' as const : rel?.status || 'none',
       };
     })
     .sort((a, b) => {
+      if (a.isPinned && !b.isPinned) return -1;
+      if (b.isPinned && !a.isPinned) return 1;
       if (a.relationStatus === 'pending_in' && b.relationStatus !== 'pending_in') return -1;
       if (b.relationStatus === 'pending_in' && a.relationStatus !== 'pending_in') return 1;
       const aTime = a.lastMessage?.timestamp || relationsMap.value[a.peerId]?.updatedAt || 0;
@@ -1066,6 +1097,8 @@ function sendChatMessage(
     replyToId: extra?.replyTo?.id,
     replyPreview: extra?.replyTo ? extra.replyTo.text || t.value.voiceNote : undefined,
     timestamp: Date.now(),
+    ttlSec: chatTimersMap.value[peerId] || undefined,
+    expiresAt: chatTimersMap.value[peerId] ? Date.now() + chatTimersMap.value[peerId] * 1000 : undefined,
     status: isSelf || isPublic ? 'seen' : 'sent',
   };
 
@@ -1198,6 +1231,75 @@ function handleDeleteMessage(messageId: string) {
   }
 }
 
+function togglePinChat(peerId: string) {
+  if (!currentUser.value || !peerId) return;
+  const set = new Set(pinnedChatIds.value);
+  if (set.has(peerId)) set.delete(peerId);
+  else set.add(peerId);
+  pinnedChatIds.value = Array.from(set);
+  savePinnedChatsPersistent(currentUser.value.id, pinnedChatIds.value);
+}
+
+function togglePinMessage(messageId: string) {
+  if (!activePeerId.value || !currentUser.value) return;
+  const peerId = activePeerId.value;
+  if (peerId !== currentUser.value.id && !canCommunicateWith(peerId)) return;
+  const list = chatsMap.value[peerId] || [];
+  const idx = list.findIndex((m) => m.id === messageId);
+  if (idx < 0) return;
+  const target = list[idx];
+  const nextPinned = !target.pinned;
+  const updated: ChatMessage = { ...target, pinned: nextPinned };
+  const nextList = [...list];
+  nextList[idx] = updated;
+  chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+  persistChats();
+
+  const wireMsg: ChatMessage = { ...updated, senderAvatar: undefined };
+  realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
+  if (peerId !== currentUser.value.id) {
+    realtime.publishHistoryMessage(peerId, wireMsg);
+    realtime.sendInboxPacket(peerId, {
+      type: 'pin',
+      messageId,
+      fromId: currentUser.value.id,
+      toId: peerId,
+      pinned: nextPinned,
+    });
+  }
+}
+
+function setChatTimer(peerId: string, ttlSec: number) {
+  if (!currentUser.value || !peerId) return;
+  const next = { ...chatTimersMap.value };
+  if (ttlSec > 0) next[peerId] = ttlSec;
+  else delete next[peerId];
+  chatTimersMap.value = next;
+  saveChatTimersPersistent(currentUser.value.id, next);
+}
+
+function purgeExpiredMessages() {
+  if (!currentUser.value) return;
+  const now = Date.now();
+  let changed = false;
+  const nextMap: Record<string, ChatMessage[]> = {};
+  for (const [peerId, list] of Object.entries(chatsMap.value)) {
+    const kept = list.filter((m) => {
+      if (m.expiresAt && now >= m.expiresAt) {
+        changed = true;
+        realtime.deleteHistoryMessage(currentUser.value!.id, m.id);
+        return false;
+      }
+      return true;
+    });
+    nextMap[peerId] = kept;
+  }
+  if (changed) {
+    chatsMap.value = nextMap;
+    persistChats();
+  }
+}
+
 function handleDeleteChat(peerId: string) {
   if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID) return;
   const msgs = chatsMap.value[peerId] || [];
@@ -1234,6 +1336,8 @@ function wireVoiceEngine(targetPeerId: string, callId: string) {
       timestamp: Date.now(),
     });
   };
+  voiceEngine.onLocalStream = (stream) => { localCallStream.value = stream; };
+  voiceEngine.onRemoteStream = (stream) => { remoteCallStream.value = stream; };
   voiceEngine.onSpectrum = (bars) => {
     callState.value.spectrum = bars;
   };
@@ -1256,7 +1360,7 @@ function wireVoiceEngine(targetPeerId: string, callId: string) {
   };
 }
 
-async function startVoiceCall(peerId: string) {
+async function startVoiceCall(peerId: string, callType: 'audio' | 'video' = 'audio') {
   if (!currentUser.value || peerId === currentUser.value.id || !canCommunicateWith(peerId)) return;
   const peer = directory.value[peerId];
   const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1266,6 +1370,8 @@ async function startVoiceCall(peerId: string) {
     peerName: peer?.displayName || `@${peerId}`,
     peerAvatar: peer?.avatarDataUrl || '',
     direction: 'outgoing',
+    callType,
+    cameraOff: false,
     phase: 'calling',
     startedAt: null,
     durationSec: 0,
@@ -1277,9 +1383,10 @@ async function startVoiceCall(peerId: string) {
   wireVoiceEngine(peerId, callId);
   voiceEngine.startTone('dialing', settings.value.soundEnabled);
   try {
-    const offer = await voiceEngine.createOffer();
+    const offer = await voiceEngine.createOffer(callType === 'video');
     realtime.sendRTCSignal(peerId, {
       kind: 'offer',
+      callType,
       callId,
       fromId: currentUser.value.id,
       toId: peerId,
@@ -1332,6 +1439,8 @@ async function handleIncomingRTCSignal(signal: RTCSignalPacket) {
       peerName: signal.fromName || peer?.displayName || `@${signal.fromId}`,
       peerAvatar: signal.fromAvatar || peer?.avatarDataUrl || '',
       direction: 'incoming',
+      callType: signal.callType === 'video' ? 'video' : 'audio',
+      cameraOff: false,
       phase: 'ringing',
       startedAt: null,
       durationSec: 0,
@@ -1375,7 +1484,7 @@ async function acceptIncomingCall() {
   voiceEngine.stopTone();
   wireVoiceEngine(offerSig.fromId, offerSig.callId);
   try {
-    const answer = await voiceEngine.acceptOffer(remoteSdp);
+    const answer = await voiceEngine.acceptOffer(remoteSdp, offerSig.callType === 'video');
     callState.value.phase = 'connected';
     if (callDurationTimer) window.clearInterval(callDurationTimer);
     callDurationTimer = window.setInterval(() => {
@@ -1438,6 +1547,7 @@ function finishActiveCall(outcome: CallRecord['outcome']) {
         direction: callState.value.direction,
         outcome,
         durationSec: callState.value.durationSec,
+        callType: callState.value.callType,
         timestamp: Date.now(),
       },
       ...callsLog.value,
@@ -1460,10 +1570,20 @@ function toggleCallSpeaker() {
   voiceEngine.setSpeakerBoost(callState.value.speakerBoost);
 }
 
+function toggleCallCamera() {
+  callState.value.cameraOff = !callState.value.cameraOff;
+  voiceEngine.setCameraOff(callState.value.cameraOff);
+}
+
+function switchCallCamera() {
+  voiceEngine.switchCamera();
+}
+
 onMounted(async () => {
   presenceTickTimer = window.setInterval(() => {
     nowTick.value = Date.now();
   }, 8000);
+  expiryTimer = window.setInterval(purgeExpiredMessages, 5000);
   window.addEventListener('hashchange', checkSecretRoute);
   await checkSecretRoute();
 
@@ -1513,6 +1633,7 @@ onUnmounted(() => {
   realtime.disconnect();
   voiceEngine.cleanup();
   if (presenceTickTimer) window.clearInterval(presenceTickTimer);
+  if (expiryTimer) window.clearInterval(expiryTimer);
   if (callDurationTimer) window.clearInterval(callDurationTimer);
   for (const timer of Object.values(dmTypingTimers)) {
     window.clearTimeout(timer);
@@ -1753,19 +1874,24 @@ onUnmounted(() => {
               :messages="activeMessages"
               :directory="directory"
               :relation-status="getRelationStatus(activePeerId)"
+              :is-chat-pinned="pinnedChatIds.includes(activePeerId)"
+              :timer-sec="chatTimersMap[activePeerId] || 0"
               :wallpaper-url="chatWallpaperUrl"
               :wallpaper-dim="settings.wallpaperDim ?? 35"
               @back="activePeerId = null"
               @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
               @send-image="(url, caption) => sendChatMessage('image', caption, { mediaDataUrl: url })"
-              @start-call="activePeerId && startVoiceCall(activePeerId)"
+              @start-call="(ctype) => activePeerId && startVoiceCall(activePeerId, ctype)"
               @open-peer="openChatWithPeer"
               @typing="handleTypingEmit"
               @react="handleReaction"
               @edit-msg="handleEditMessage"
               @delete-msg="handleDeleteMessage"
               @delete-chat="activePeerId && handleDeleteChat(activePeerId)"
+              @toggle-pin-chat="activePeerId && togglePinChat(activePeerId)"
+              @toggle-pin-msg="togglePinMessage"
+              @set-timer="(sec) => activePeerId && setChatTimer(activePeerId, sec)"
               @update-wallpaper="handleUpdateWallpaper"
               @update-wallpaper-dim="(d) => handleUpdateSettings({ ...settings, wallpaperDim: d })"
               @send-request="activePeerId && sendChatRequest(activePeerId)"
@@ -1892,11 +2018,15 @@ onUnmounted(() => {
     <VoiceCallOverlay
       :lang="settings.lang"
       :call-state="callState"
+      :local-stream="localCallStream"
+      :remote-stream="remoteCallStream"
       @accept="acceptIncomingCall"
       @decline="declineIncomingCall"
       @hangup="hangupCall"
       @toggle-mute="toggleCallMute"
       @toggle-speaker="toggleCallSpeaker"
+      @toggle-camera="toggleCallCamera"
+      @switch-camera="switchCallCamera"
     />
 
     <!-- PWA Install Guide Modal -->

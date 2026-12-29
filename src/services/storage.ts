@@ -263,3 +263,23 @@ export async function saveRelationshipsPersistent(
 ): Promise<void> {
   await kvSet(`rels_${userId}`, JSON.parse(JSON.stringify(rels)));
 }
+
+export async function loadPinnedChatsPersistent(userId: string): Promise<string[]> {
+  const saved = await kvGet<string[]>(`pinned_chats_${userId}`);
+  if (Array.isArray(saved)) return saved;
+  return [];
+}
+
+export async function savePinnedChatsPersistent(userId: string, ids: string[]): Promise<void> {
+  await kvSet(`pinned_chats_${userId}`, JSON.parse(JSON.stringify(ids)));
+}
+
+export async function loadChatTimersPersistent(userId: string): Promise<Record<string, number>> {
+  const saved = await kvGet<Record<string, number>>(`chat_timers_${userId}`);
+  if (saved && typeof saved === 'object') return saved;
+  return {};
+}
+
+export async function saveChatTimersPersistent(userId: string, map: Record<string, number>): Promise<void> {
+  await kvSet(`chat_timers_${userId}`, JSON.parse(JSON.stringify(map)));
+}
