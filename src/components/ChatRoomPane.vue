@@ -28,9 +28,10 @@ import {
   Video,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
+import VerifiedBadge from './VerifiedBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
 import { COPY } from '../services/i18n';
-import type { AppLang, ChatMessage, PresenceInfo, RelationStatus, UserProfile } from '../types/chat';
+import { SYSTEM_USER_ID, type AdminBadgeType, type AppLang, type ChatMessage, type PresenceInfo, type RelationStatus, type UserProfile } from '../types/chat';
 
 const props = defineProps<{
   lang: AppLang;
@@ -46,6 +47,11 @@ const props = defineProps<{
   timerSec?: number;
   wallpaperUrl?: string;
   wallpaperDim?: number;
+  peerBadge?: AdminBadgeType;
+  callsEnabled?: boolean;
+  videoCallsEnabled?: boolean;
+  voiceEnabled?: boolean;
+  mediaEnabled?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -73,12 +79,13 @@ const emit = defineEmits<{
 
 const t = computed(() => COPY[props.lang]);
 const isSaved = computed(() => props.peerId === props.currentUser.id);
+const isSystem = computed(() => props.peerId === SYSTEM_USER_ID);
 const effectiveRelation = computed<RelationStatus>(() =>
-  isSaved.value ? 'accepted' : props.relationStatus || 'none'
+  isSaved.value || isSystem.value ? 'accepted' : props.relationStatus || 'none'
 );
-const canChat = computed(() => isSaved.value || effectiveRelation.value === 'accepted');
+const canChat = computed(() => isSaved.value || isSystem.value || effectiveRelation.value === 'accepted');
 const peerName = computed(() =>
-  isSaved.value ? t.value.savedMessages : props.peerProfile?.displayName || `@${props.peerId}`
+  isSaved.value ? t.value.savedMessages : isSystem.value ? (props.lang === 'fa' ? 'مدیریت زهرا پرنسس' : 'Official Admin') : props.peerProfile?.displayName || `@${props.peerId}`
 );
 const peerAvatar = computed(() => (isSaved.value ? '' : props.peerProfile?.avatarDataUrl || ''));
 
@@ -456,7 +463,7 @@ onUnmounted(() => {
           />
 
           <div class="min-w-0">
-            <p class="text-sm font-bold truncate">{{ peerName }}</p>
+            <p class="text-sm font-bold truncate flex items-center gap-1"><span class="truncate">{{ peerName }}</span><VerifiedBadge v-if="isSystem" badge="admin" size="xs" /><VerifiedBadge v-else-if="!isSaved" :badge="peerBadge" size="xs" /></p>
             <p
               class="text-[11px] truncate"
               :class="isTyping && canChat ? 'accent-text font-semibold' : 'text-slate-500 dark:text-slate-400'"
@@ -553,7 +560,7 @@ onUnmounted(() => {
         </div>
 
         <button
-          v-if="!isSaved && canChat"
+          v-if="!isSaved && !isSystem && canChat && videoCallsEnabled !== false"
           type="button"
           @click="emit('start-call', 'video')"
           class="min-w-[38px] min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
@@ -564,7 +571,7 @@ onUnmounted(() => {
           <span class="hidden lg:inline">{{ t.videoCall }}</span>
         </button>
         <button
-          v-if="!isSaved && canChat"
+          v-if="!isSaved && !isSystem && canChat && callsEnabled !== false"
           type="button"
           @click="emit('start-call', 'audio')"
           class="min-w-[38px] min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
@@ -891,6 +898,12 @@ onUnmounted(() => {
     </div>
 
     <!-- Composer Bar (ONLY unlocked when accepted or Saved Messages!) -->
+    <div
+      v-else-if="isSystem"
+      class="relative z-20 shrink-0 p-3 bg-white/95 dark:bg-[#131A26]/95 border-t border-slate-200 dark:border-slate-800 text-center text-xs font-bold text-amber-500 pb-safe"
+    >
+      {{ lang === 'fa' ? 'این کانال پیام رسمی مدیریت است (فقط خواندنی).' : 'Official read-only admin announcement channel.' }}
+    </div>
     <form
       v-else
       @submit.prevent="submitText"
@@ -898,7 +911,7 @@ onUnmounted(() => {
     >
       <!-- Photo Upload (hidden while recording to keep mobile bar roomy) -->
       <label
-        v-if="!isRecording"
+        v-if="!isRecording && mediaEnabled !== false"
         class="min-w-[40px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0"
       >
         <ImageIcon class="w-5 h-5" />
@@ -965,7 +978,7 @@ onUnmounted(() => {
 
       <!-- Send Text OR Voice Note -->
       <button
-        v-if="draftText.trim().length > 0 && !isRecording"
+        v-if="(draftText.trim().length > 0 && !isRecording) || (voiceEnabled === false && !isRecording)"
         type="submit"
         class="min-w-[44px] min-h-[44px] rounded-xl accent-bg flex items-center justify-center shrink-0 hover:opacity-90 active:scale-95 transition"
         aria-label="Send message"
@@ -974,7 +987,7 @@ onUnmounted(() => {
         <Send v-else class="w-5 h-5" />
       </button>
       <button
-        v-else
+        v-else-if="voiceEnabled !== false"
         type="button"
         @click="toggleRecording"
         class="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center shrink-0 transition"
@@ -1032,7 +1045,7 @@ onUnmounted(() => {
               <Download class="w-3.5 h-3.5" />
               <span>{{ t.downloadAvatarBtn }}</span>
             </button>
-            <h4 class="text-lg font-extrabold mt-2.5 break-words max-w-full">{{ peerName }}</h4>
+            <h4 class="text-lg font-extrabold mt-2.5 break-words max-w-full flex items-center justify-center gap-1.5"><span>{{ peerName }}</span><VerifiedBadge v-if="isSystem" badge="admin" size="md" /><VerifiedBadge v-else-if="!isSaved" :badge="peerBadge" size="md" /></h4>
             <button
               type="button"
               @click="copyPeerId"
@@ -1074,9 +1087,10 @@ onUnmounted(() => {
 
           <!-- Contextual Quick Actions -->
           <div class="pt-1 space-y-2">
-            <template v-if="effectiveRelation === 'accepted'">
-              <div class="grid grid-cols-2 gap-2">
+            <template v-if="effectiveRelation === 'accepted' && !isSystem">
+              <div class="grid grid-cols-2 gap-2" v-if="callsEnabled !== false || videoCallsEnabled !== false">
                 <button
+                  v-if="callsEnabled !== false"
                   type="button"
                   @click="showProfileModal = false; emit('start-call', 'audio')"
                   class="min-h-[42px] px-3 rounded-xl accent-bg text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-95"
@@ -1085,6 +1099,7 @@ onUnmounted(() => {
                   <span>{{ t.voiceCall }}</span>
                 </button>
                 <button
+                  v-if="videoCallsEnabled !== false"
                   type="button"
                   @click="showProfileModal = false; emit('start-call', 'video')"
                   class="min-h-[42px] px-3 rounded-xl accent-soft-bg accent-text text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-90"

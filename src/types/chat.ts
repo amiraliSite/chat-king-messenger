@@ -179,7 +179,47 @@ export type InboxWirePacket =
       pinned: boolean;
     };
 
-export type AuditEventType = 'visit' | 'register' | 'login' | 'admin_fail';
+export const SYSTEM_USER_ID = '__system__';
+
+export type AdminBadgeType = 'verified' | 'admin';
+
+export interface AdminConfig {
+  updatedAt: number;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  registrationOpen: boolean;
+  callsEnabled: boolean;
+  videoCallsEnabled: boolean;
+  mediaEnabled: boolean;
+  voiceEnabled: boolean;
+  bannerEnabled: boolean;
+  bannerText: string;
+  bannerTone: 'info' | 'warning' | 'success';
+  bannedUserIds: string[];
+  deletedUserIds: string[];
+  badges: Record<string, AdminBadgeType>;
+  lockClearedAt: number;
+}
+
+export const DEFAULT_ADMIN_CONFIG: AdminConfig = {
+  updatedAt: 0,
+  maintenanceMode: false,
+  maintenanceMessage: 'برنامه در حال به‌روزرسانی کوتاه است. لطفاً کمی بعد دوباره سر بزنید.',
+  registrationOpen: true,
+  callsEnabled: true,
+  videoCallsEnabled: true,
+  mediaEnabled: true,
+  voiceEnabled: true,
+  bannerEnabled: false,
+  bannerText: '',
+  bannerTone: 'info',
+  bannedUserIds: [],
+  deletedUserIds: [],
+  badges: {},
+  lockClearedAt: 0,
+};
+
+export type AuditEventType = 'visit' | 'register' | 'login' | 'admin_fail' | 'call';
 
 export interface AuditEntry {
   eventId: string;

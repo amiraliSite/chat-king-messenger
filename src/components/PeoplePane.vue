@@ -12,9 +12,11 @@ import {
   X,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
+import VerifiedBadge from './VerifiedBadge.vue';
 import { normalizeUserId } from '../services/crypto';
 import { COPY } from '../services/i18n';
 import type {
+  AdminBadgeType,
   AppLang,
   PresenceInfo,
   RelationRecord,
@@ -28,6 +30,8 @@ const props = defineProps<{
   directory: Record<string, UserProfile>;
   presenceMap: Record<string, PresenceInfo>;
   relationsMap: Record<string, RelationRecord>;
+  badges?: Record<string, AdminBadgeType>;
+  excludedIds?: string[];
 }>();
 
 const emit = defineEmits<{
@@ -190,7 +194,7 @@ function submitSearch() {
                 :online="!!presenceMap[user.id]?.online"
               />
               <div class="min-w-0">
-                <p class="text-sm font-bold truncate">{{ user.displayName }}</p>
+                <p class="text-sm font-bold truncate flex items-center gap-1"><span class="truncate">{{ user.displayName }}</span><VerifiedBadge :badge="badges?.[user.id]" size="xs" /></p>
                 <p class="text-xs text-slate-500 dark:text-slate-400 font-latin truncate" dir="ltr">
                   @{{ user.id }}
                 </p>

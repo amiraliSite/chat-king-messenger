@@ -28,6 +28,9 @@ const props = defineProps<{
   canInstall: boolean;
   isInstalled: boolean;
   waitForSync: () => Promise<void>;
+  registrationOpen?: boolean;
+  bannedUserIds?: string[];
+  deletedUserIds?: string[];
 }>();
 
 const emit = defineEmits<{
@@ -130,6 +133,19 @@ async function handleSubmit() {
 
     const passHash = await hashPassword(password.value, id);
     const dirRecord = props.directory[id];
+
+    if ((props.bannedUserIds || []).includes(id)) {
+      errorMsg.value = props.lang === 'fa' ? 'این حساب توسط مدیریت مسدود شده است.' : 'This account has been suspended by admin.';
+      return;
+    }
+    if ((props.deletedUserIds || []).includes(id) && mode.value === 'login') {
+      errorMsg.value = props.lang === 'fa' ? 'این حساب توسط مدیریت حذف شده است.' : 'This account has been removed by admin.';
+      return;
+    }
+    if (mode.value === 'register' && props.registrationOpen === false) {
+      errorMsg.value = props.lang === 'fa' ? 'ثبت‌نام جدید موقتاً توسط مدیریت بسته شده است.' : 'New registration is temporarily closed.';
+      return;
+    }
 
     if (mode.value === 'login') {
       if (dirRecord) {
@@ -328,6 +344,9 @@ async function handleSubmit() {
 
           <form @submit.prevent="handleSubmit" class="space-y-4">
             <!-- Avatar Picker (Register) -->
+            <div v-if="mode === 'register' && props.registrationOpen === false" class="rounded-xl bg-amber-500/15 border border-amber-500/30 p-3 text-xs font-bold text-amber-600 dark:text-amber-300 text-center">
+              {{ lang === 'fa' ? 'ثبت‌نام کاربر جدید موقتاً توسط مدیریت غیرفعال است. اگر حساب دارید وارد شوید.' : 'New registration is temporarily closed by the administrator.' }}
+            </div>
             <div v-if="mode === 'register'" class="flex items-center gap-4">
               <div class="relative shrink-0">
                 <div class="w-16 h-16 rounded-2xl overflow-hidden bg-slate-100 dark:bg-[#0B0F17] border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center">

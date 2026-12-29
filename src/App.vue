@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
-import { Crown, MessageCircle, Phone, Settings, Users, Smartphone, X } from 'lucide-vue-next';
+import { Ban, Crown, Megaphone, MessageCircle, Phone, Settings, Users, Smartphone, Wrench, X } from 'lucide-vue-next';
 import AdminVault from './components/AdminVault.vue';
 import AuthScreen from './components/AuthScreen.vue';
 import AvatarBadge from './components/AvatarBadge.vue';
@@ -21,6 +21,8 @@ import {
   isVaultLockedOut,
 } from './services/security';
 import {
+  deleteProfilePersistent,
+  loadAdminConfigPersistent,
   loadAllProfilesPersistent,
   loadAuditPersistent,
   loadCallsPersistent,
@@ -31,6 +33,7 @@ import {
   loadRelationshipsPersistent,
   loadWallpaperPersistent,
   loadUnreadPersistent,
+  saveAdminConfigPersistent,
   saveAuditPersistent,
   saveCallsPersistent,
   saveChatTimersPersistent,
@@ -44,7 +47,10 @@ import {
 } from './services/storage';
 import { VoiceCallEngine } from './services/webrtc';
 import {
+  DEFAULT_ADMIN_CONFIG,
   PUBLIC_ROOM_ID,
+  SYSTEM_USER_ID,
+  type AdminConfig,
   type ActiveCallState,
   type AuditEntry,
   type AuditEventType,
@@ -101,6 +107,114 @@ const currentUser = ref<UserProfile | null>(null);
 const activeTab = ref<MainTab>('chats');
 const activePeerId = ref<string | null>(null);
 const isAdminVaultRoute = ref(false);
+const adminConfig = ref<AdminConfig>({ ...DEFAULT_ADMIN_CONFIG });
+const dismissedBannerKey = ref('');
+function dismissBanner() {
+  dismissedBannerKey.value = activeBannerKey.value;
+  try {
+    localStorage.setItem('ck_dismissed_banner_v1', activeBannerKey.value);
+  } catch {
+    // ignore
+  }
+}
+
+const activeBannerKey = computed(() =>
+  adminConfig.value.bannerEnabled && adminConfig.value.bannerText.trim()
+    ? `${adminConfig.value.updatedAt}_${adminConfig.value.bannerText.trim()}`
+    : ''
+);
+const showGlobalBanner = computed(
+  () => !!activeBannerKey.value && dismissedBannerKey.value !== activeBannerKey.value
+);
+const isCurrentUserBanned = computed(
+  () =>
+    !!currentUser.value &&
+    (adminConfig.value.bannedUserIds || []).includes(currentUser.value.id)
+);
+const isCurrentUserDeleted = computed(
+  () =>
+    !!currentUser.value &&
+    (adminConfig.value.deletedUserIds || []).includes(currentUser.value.id)
+);
+const excludedUserIds = computed(() => [
+  ...new Set([
+    ...(adminConfig.value.deletedUserIds || []),
+    ...(adminConfig.value.bannedUserIds || []),
+  ]),
+]);
+
+function applyRemoteAdminConfig(incoming: AdminConfig) {
+  if (!incoming || typeof incoming !== 'object') return;
+  if (incoming.updatedAt < adminConfig.value.updatedAt) return;
+  const merged: AdminConfig = {
+    ...DEFAULT_ADMIN_CONFIG,
+    ...incoming,
+    bannedUserIds: Array.isArray(incoming.bannedUserIds) ? incoming.bannedUserIds : [],
+    deletedUserIds: Array.isArray(incoming.deletedUserIds) ? incoming.deletedUserIds : [],
+    badges: incoming.badges && typeof incoming.badges === 'object' ? incoming.badges : {},
+  };
+  adminConfig.value = merged;
+  saveAdminConfigPersistent(merged);
+
+  // Honor remote admin unlock signal for local vault lockouts without modifying security.ts
+  if (merged.lockClearedAt > 0) {
+    try {
+      const lockRaw = localStorage.getItem('ck_vault_lock_until_v1') || sessionStorage.getItem('ck_vault_lock_until_v1');
+      if (lockRaw) {
+        const lockUntil = Number(lockRaw);
+        const estimatedSetAt = lockUntil - 24 * 60 * 60 * 1000;
+        if (Number.isFinite(lockUntil) && merged.lockClearedAt > estimatedSetAt) {
+          localStorage.removeItem('ck_vault_lock_until_v1');
+          sessionStorage.removeItem('ck_vault_lock_until_v1');
+        }
+      }
+    } catch {
+      // ignore storage limits
+    }
+  }
+}
+
+function handleUpdateAdminConfig(next: AdminConfig) {
+  const normalized: AdminConfig = { ...next, updatedAt: Date.now() };
+  adminConfig.value = normalized;
+  saveAdminConfigPersistent(normalized);
+  realtime.publishAdminConfig(normalized);
+}
+
+function handleAdminDeleteUser(userId: string) {
+  const nextDeleted = Array.from(new Set([...(adminConfig.value.deletedUserIds || []), userId]));
+  handleUpdateAdminConfig({ ...adminConfig.value, deletedUserIds: nextDeleted });
+  const copy = { ...directory.value };
+  delete copy[userId];
+  directory.value = copy;
+  deleteProfilePersistent(userId);
+  realtime.deleteUserProfile(userId);
+}
+
+function handleAdminSendSystemMsg(targetUserId: string, text: string) {
+  const msg: ChatMessage = {
+    id: `sys_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    fromId: SYSTEM_USER_ID,
+    toId: targetUserId,
+    senderName: 'مدیریت زهرا پرنسس',
+    kind: 'text',
+    text,
+    timestamp: Date.now(),
+    status: 'sent',
+  };
+  realtime.publishHistoryMessage(targetUserId, msg);
+  realtime.sendInboxPacket(targetUserId, { type: 'message', message: msg });
+}
+
+function handleAdminDeleteAuditEntries(eventIds: string[]) {
+  if (!eventIds.length) return;
+  const delSet = new Set(eventIds);
+  auditEntries.value = auditEntries.value.filter((e) => !delSet.has(e.eventId));
+  saveAuditPersistent(auditEntries.value);
+  for (const id of eventIds) {
+    realtime.deleteAuditEntry(id);
+  }
+}
 const directorySynced = ref(false);
 
 const directory = ref<Record<string, UserProfile>>({});
@@ -122,13 +236,13 @@ const EDIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour strict edit window
 
 function getRelationStatus(peerId: string): RelationStatus {
   if (!currentUser.value) return 'none';
-  if (peerId === currentUser.value.id) return 'accepted';
+  if (peerId === currentUser.value.id || peerId === SYSTEM_USER_ID) return 'accepted';
   return relationsMap.value[peerId]?.status || 'none';
 }
 
 function canCommunicateWith(peerId: string): boolean {
   if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID) return false;
-  if (peerId === currentUser.value.id) return true;
+  if (peerId === currentUser.value.id || peerId === SYSTEM_USER_ID) return true;
   return getRelationStatus(peerId) === 'accepted';
 }
 
@@ -568,6 +682,7 @@ function ensurePeerConversation(peerId: string) {
 }
 
 function mergeProfileIntoDirectory(profile: UserProfile) {
+  if (profile?.id && (adminConfig.value.deletedUserIds || []).includes(profile.id)) return;
   if (!profile || !profile.id || profile.id === PUBLIC_ROOM_ID) return;
   const existing = directory.value[profile.id];
   // Protect original username owner from hijacking by newer duplicate registrations
@@ -726,6 +841,19 @@ function setupRealtime(userId: string) {
     },
     onAuditEntry(entry) {
       saveAuditEntry(entry);
+    },
+    onAuditDelete(eventId) {
+      auditEntries.value = auditEntries.value.filter((e) => e.eventId !== eventId);
+      saveAuditPersistent(auditEntries.value);
+    },
+    onAdminConfig(cfg) {
+      applyRemoteAdminConfig(cfg);
+    },
+    onUserDirectoryDelete(uid) {
+      const copy = { ...directory.value };
+      delete copy[uid];
+      directory.value = copy;
+      deleteProfilePersistent(uid);
     },
     onPublicMessage(msg) {
       upsertPublicMessage(msg, true);
@@ -1021,13 +1149,14 @@ const conversations = computed<ConversationSummary[]>(() => {
     })
     .map((peerId) => {
       const isSaved = peerId === currentUser.value!.id;
+      const isSystem = peerId === SYSTEM_USER_ID;
       const peerProfile = directory.value[peerId];
       const rel = relationsMap.value[peerId];
       const msgs = chatsMap.value[peerId] || [];
       const lastMessage = msgs[msgs.length - 1];
       return {
         peerId,
-        peerName: isSaved ? t.value.savedMessages : peerProfile?.displayName || rel?.peerName || `@${peerId}`,
+        peerName: isSaved ? t.value.savedMessages : isSystem ? (settings.value.lang === 'fa' ? 'مدیریت زهرا پرنسس' : 'Official Admin') : peerProfile?.displayName || rel?.peerName || `@${peerId}`,
         peerAvatar: isSaved ? '' : peerProfile?.avatarDataUrl || '',
         lastMessage,
         unreadCount: unreadMap.value[peerId] || 0,
@@ -1082,7 +1211,11 @@ function sendChatMessage(
   const isPublic = peerId === PUBLIC_ROOM_ID;
   const isSelf = peerId === currentUser.value.id;
   if (isPublic) return;
+  if (isCurrentUserBanned.value || isCurrentUserDeleted.value) return;
+  if (peerId === SYSTEM_USER_ID) return;
   if (!isSelf && !canCommunicateWith(peerId)) return;
+  if (kind === 'voice' && !adminConfig.value.voiceEnabled) return;
+  if (kind === 'image' && !adminConfig.value.mediaEnabled) return;
 
   const msg: ChatMessage = {
     id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1361,7 +1494,11 @@ function wireVoiceEngine(targetPeerId: string, callId: string) {
 }
 
 async function startVoiceCall(peerId: string, callType: 'audio' | 'video' = 'audio') {
-  if (!currentUser.value || peerId === currentUser.value.id || !canCommunicateWith(peerId)) return;
+  if (!currentUser.value || peerId === currentUser.value.id || peerId === SYSTEM_USER_ID || !canCommunicateWith(peerId)) return;
+  if (isCurrentUserBanned.value || isCurrentUserDeleted.value) return;
+  if (callType === 'video' && !adminConfig.value.videoCallsEnabled) return;
+  if (callType === 'audio' && !adminConfig.value.callsEnabled) return;
+  recordClientTelemetry('call', currentUser.value.id, `${currentUser.value.displayName} → @${peerId} (${callType === 'video' ? 'تصویری' : 'صوتی'})`);
   const peer = directory.value[peerId];
   const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   callState.value = {
@@ -1591,12 +1728,17 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', handleForegroundVisibility);
   window.addEventListener('focus', handleForegroundVisibility);
 
-  const [persistedProfiles, persistedPublic, persistedAudit, persistedWallpaper] = await Promise.all([
+  try {
+    dismissedBannerKey.value = localStorage.getItem('ck_dismissed_banner_v1') || '';
+  } catch {}
+  const [persistedProfiles, persistedPublic, persistedAudit, persistedWallpaper, persistedAdminCfg] = await Promise.all([
     loadAllProfilesPersistent(),
     loadPublicMessagesPersistent(),
     loadAuditPersistent(),
     loadWallpaperPersistent(),
+    loadAdminConfigPersistent(),
   ]);
+  if (persistedAdminCfg) applyRemoteAdminConfig(persistedAdminCfg);
   if (persistedWallpaper) chatWallpaperUrl.value = persistedWallpaper;
   directory.value = { ...persistedProfiles, ...directory.value };
   if (persistedPublic.length > 0) publicMessages.value = persistedPublic;
@@ -1648,11 +1790,76 @@ onUnmounted(() => {
     :audit-entries="auditEntries"
     :directory="directory"
     :presence-map="presenceMap"
+    :admin-config="adminConfig"
     @record-audit="(entry) => { saveAuditEntry(entry); realtime.publishAuditEntry(entry); }"
+    @update-admin-config="handleUpdateAdminConfig"
+    @delete-user="handleAdminDeleteUser"
+    @send-system-msg="handleAdminSendSystemMsg"
+    @delete-audit-entries="handleAdminDeleteAuditEntries"
     @exit-vault="isAdminVaultRoute = false"
   />
 
   <template v-else>
+    <!-- Maintenance Mode Screen (for non-admin visitors & users) -->
+    <div
+      v-if="adminConfig.maintenanceMode"
+      dir="rtl"
+      class="app-viewport bg-[#080C14] text-slate-100 flex flex-col items-center justify-center p-6 text-center"
+    >
+      <div class="w-16 h-16 rounded-2xl bg-amber-400/15 border border-amber-400/30 text-amber-400 flex items-center justify-center mb-4">
+        <Wrench class="w-8 h-8" />
+      </div>
+      <h1 class="text-xl font-extrabold mb-2">زهرا پرنسس · در حال به‌روزرسانی</h1>
+      <p class="text-sm text-slate-400 max-w-sm leading-relaxed">
+        {{ adminConfig.maintenanceMessage || 'برنامه در حال به‌روزرسانی کوتاه است. لطفاً کمی بعد دوباره سر بزنید.' }}
+      </p>
+    </div>
+
+    <!-- Banned / Deleted Account Screen -->
+    <div
+      v-else-if="isCurrentUserBanned || isCurrentUserDeleted"
+      dir="rtl"
+      class="app-viewport bg-[#080C14] text-slate-100 flex flex-col items-center justify-center p-6 text-center"
+    >
+      <div class="w-16 h-16 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center mb-4">
+        <Ban class="w-8 h-8" />
+      </div>
+      <h1 class="text-xl font-extrabold mb-2">
+        {{ isCurrentUserDeleted ? 'حساب شما حذف شده است' : 'حساب شما مسدود شده است' }}
+      </h1>
+      <p class="text-sm text-slate-400 max-w-sm leading-relaxed mb-5">
+        {{ isCurrentUserDeleted ? 'این حساب توسط مدیریت برنامه حذف شده است.' : 'دسترسی این حساب توسط مدیریت برنامه محدود شده است.' }}
+      </p>
+      <button
+        type="button"
+        @click="handleLogout"
+        class="min-h-[44px] px-6 rounded-xl bg-rose-500 text-white text-sm font-bold hover:opacity-90"
+      >
+        خروج از حساب
+      </button>
+    </div>
+
+    <template v-else>
+    <!-- Global Admin Announcement Banner -->
+    <div
+      v-if="showGlobalBanner"
+      class="shrink-0 z-40 px-3 py-2 text-xs font-bold flex items-center justify-between gap-2"
+      :class="adminConfig.bannerTone === 'warning' ? 'bg-amber-500 text-slate-950' : adminConfig.bannerTone === 'success' ? 'bg-emerald-500 text-slate-950' : 'bg-sky-500 text-slate-950'"
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <Megaphone class="w-4 h-4 shrink-0" />
+        <span class="leading-snug">{{ adminConfig.bannerText }}</span>
+      </div>
+      <button
+        type="button"
+        @click="dismissBanner"
+        class="p-1 rounded-lg hover:bg-black/10 shrink-0"
+        aria-label="Close banner"
+      >
+        <X class="w-3.5 h-3.5" />
+      </button>
+    </div>
+
     <!-- Offline status strip -->
     <div
       v-if="!isNetworkOnline"
@@ -1676,6 +1883,9 @@ onUnmounted(() => {
       :can-install="!!canPromptInstall"
       :is-installed="isInstalled"
       :wait-for-sync="() => realtime.waitForInitialSync(2000)"
+      :registration-open="adminConfig.registrationOpen"
+      :banned-user-ids="adminConfig.bannedUserIds"
+      :deleted-user-ids="adminConfig.deletedUserIds"
       @authenticated="(p, isNew) => handleAuthenticated(p, isNew, true)"
       @toggle-lang="settings.lang = settings.lang === 'fa' ? 'en' : 'fa'"
       @toggle-theme="settings.theme = settings.theme === 'dark' ? 'light' : 'dark'"
@@ -1852,6 +2062,7 @@ onUnmounted(() => {
             :presence-map="presenceMap"
             :typing-map="typingMap"
             :directory="directory"
+            :badges="adminConfig.badges"
             @select-peer="openChatWithPeer"
             @open-direct-id="openChatWithPeer"
           />
@@ -1878,6 +2089,11 @@ onUnmounted(() => {
               :timer-sec="chatTimersMap[activePeerId] || 0"
               :wallpaper-url="chatWallpaperUrl"
               :wallpaper-dim="settings.wallpaperDim ?? 35"
+              :peer-badge="adminConfig.badges?.[activePeerId]"
+              :calls-enabled="adminConfig.callsEnabled"
+              :video-calls-enabled="adminConfig.videoCallsEnabled"
+              :voice-enabled="adminConfig.voiceEnabled"
+              :media-enabled="adminConfig.mediaEnabled"
               @back="activePeerId = null"
               @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
@@ -1932,6 +2148,8 @@ onUnmounted(() => {
             :directory="directory"
             :presence-map="presenceMap"
             :relations-map="relationsMap"
+            :badges="adminConfig.badges"
+            :excluded-ids="excludedUserIds"
             @chat-peer="openChatWithPeer"
             @call-peer="startVoiceCall"
             @send-request="sendChatRequest"
@@ -2055,5 +2273,6 @@ onUnmounted(() => {
         </button>
       </div>
     </div>
+    </template>
   </template>
 </template>

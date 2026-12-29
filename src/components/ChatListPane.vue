@@ -2,10 +2,12 @@
 import { computed, ref } from 'vue';
 import { Search, Plus, MessageSquarePlus, Clock, Ban, UserPlus, Pin } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
+import VerifiedBadge from './VerifiedBadge.vue';
 import { formatClockTime, normalizeUserId } from '../services/crypto';
 import { COPY } from '../services/i18n';
 import {
   PUBLIC_ROOM_ID,
+  type AdminBadgeType,
   type AppLang,
   type ChatMessage,
   type PresenceInfo,
@@ -32,6 +34,7 @@ const props = defineProps<{
   presenceMap: Record<string, PresenceInfo>;
   typingMap: Record<string, boolean>;
   directory: Record<string, UserProfile>;
+  badges?: Record<string, AdminBadgeType>;
 }>();
 
 const emit = defineEmits<{
@@ -162,6 +165,7 @@ function getPreview(conv: ConversationSummary): string {
           <div class="flex items-center justify-between gap-2">
             <p class="text-sm font-bold truncate flex items-center gap-1.5">
               <span class="truncate">{{ conv.peerName }}</span>
+              <VerifiedBadge v-if="!conv.isSaved" :badge="badges?.[conv.peerId]" size="xs" />
               <span
                 v-if="!conv.isSaved && conv.relationStatus === 'pending_in'"
                 class="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-400 shrink-0 inline-flex items-center gap-1"
@@ -224,7 +228,7 @@ function getPreview(conv: ConversationSummary): string {
         >
           <AvatarBadge :name="user.displayName" :avatar="user.avatarDataUrl" />
           <div class="flex-1 min-w-0">
-            <p class="text-sm font-bold truncate">{{ user.displayName }}</p>
+            <p class="text-sm font-bold truncate flex items-center gap-1"><span class="truncate">{{ user.displayName }}</span><VerifiedBadge :badge="badges?.[user.id]" size="xs" /></p>
             <p class="text-xs text-slate-500 font-latin truncate" dir="ltr">@{{ user.id }}</p>
           </div>
           <MessageSquarePlus class="w-4 h-4 accent-text shrink-0" />

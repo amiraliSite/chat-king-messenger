@@ -1,5 +1,6 @@
 import mqtt, { type MqttClient } from 'mqtt';
 import type {
+  AdminConfig,
   AuditEntry,
   ChatMessage,
   ConnectionState,
@@ -35,6 +36,9 @@ export interface RealtimeListeners {
   onRelationUpdate?: (packet: RelationWirePacket) => void;
   onRTCSignal?: (signal: RTCSignalPacket) => void;
   onAuditEntry?: (entry: AuditEntry) => void;
+  onAuditDelete?: (eventId: string) => void;
+  onAdminConfig?: (config: AdminConfig) => void;
+  onUserDirectoryDelete?: (userId: string) => void;
 }
 
 interface BrokerSlot {
@@ -221,6 +225,7 @@ export class ChatKingRealtime {
 
       // Always subscribe to global persistent directory & presence on EVERY broker
       client.subscribe(`${NAMESPACE}/users/+`, { qos: 1 });
+      client.subscribe(`${NAMESPACE}/admin_config_v1`, { qos: 1 });
       client.subscribe(`${NAMESPACE}/presence/+`, { qos: 0 });
       client.subscribe(`${NAMESPACE}/public_v1/+`, { qos: 1 });
       client.subscribe(`${NAMESPACE}/public_react_v1/+`, { qos: 1 });
@@ -309,6 +314,16 @@ export class ChatKingRealtime {
         return;
       }
 
+      if (topic.startsWith(`${NAMESPACE}/users/`) && !raw) {
+        const uid = topic.slice(`${NAMESPACE}/users/`.length);
+        if (uid) this.listeners.onUserDirectoryDelete?.(uid);
+        return;
+      }
+      if (topic.startsWith(`${NAMESPACE}/audit_v1/`) && !raw) {
+        const eid = topic.slice(`${NAMESPACE}/audit_v1/`.length);
+        if (eid) this.listeners.onAuditDelete?.(eid);
+        return;
+      }
       if (!raw) return;
       const data = JSON.parse(raw);
 
@@ -336,6 +351,8 @@ export class ChatKingRealtime {
         if (data && data.fromId && data.status) {
           this.listeners.onRelationUpdate?.(data as RelationWirePacket);
         }
+      } else if (topic === `${NAMESPACE}/admin_config_v1`) {
+        if (data && typeof data === 'object') this.listeners.onAdminConfig?.(data as AdminConfig);
       } else if (topic.startsWith(`${NAMESPACE}/audit_v1/`)) {
         if (data && data.eventId) this.listeners.onAuditEntry?.(data as AuditEntry);
       } else if (topic === `${NAMESPACE}/inbox/${this.currentUserId}`) {
@@ -511,6 +528,21 @@ export class ChatKingRealtime {
       { id: this.currentUserId, online, lastSeen: Date.now() },
       true
     );
+  }
+
+  public publishAdminConfig(config: AdminConfig) {
+    this.publish(`${NAMESPACE}/admin_config_v1`, config, true);
+  }
+
+  public deleteAuditEntry(eventId: string) {
+    if (!eventId) return;
+    this.publishRaw(`${NAMESPACE}/audit_v1/${eventId}`, '', true);
+  }
+
+  public deleteUserProfile(userId: string) {
+    if (!userId) return;
+    this.publishRaw(`${NAMESPACE}/users/${userId}`, '', true);
+    this.publishRaw(`${NAMESPACE}/presence/${userId}`, '', true);
   }
 
   public publishAuditEntry(entry: AuditEntry) {

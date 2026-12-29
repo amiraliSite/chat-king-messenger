@@ -1,4 +1,4 @@
-import type { AuditEntry, CallRecord, ChatMessage, RelationRecord, UserProfile } from '../types/chat';
+import type { AdminConfig, AuditEntry, CallRecord, ChatMessage, RelationRecord, UserProfile } from '../types/chat';
 
 const DB_NAME = 'chatking_persistent_v1';
 const DB_VERSION = 1;
@@ -282,4 +282,46 @@ export async function loadChatTimersPersistent(userId: string): Promise<Record<s
 
 export async function saveChatTimersPersistent(userId: string, map: Record<string, number>): Promise<void> {
   await kvSet(`chat_timers_${userId}`, JSON.parse(JSON.stringify(map)));
+}
+
+export async function loadAdminConfigPersistent(): Promise<AdminConfig | null> {
+  const saved = await kvGet<AdminConfig>('admin_config_v1');
+  if (saved && typeof saved === 'object') return saved;
+  try {
+    const raw = localStorage.getItem('ck_admin_config_v1');
+    if (raw) return JSON.parse(raw) as AdminConfig;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function saveAdminConfigPersistent(cfg: AdminConfig): Promise<void> {
+  const plain = JSON.parse(JSON.stringify(cfg));
+  await kvSet('admin_config_v1', plain);
+  try {
+    localStorage.setItem('ck_admin_config_v1', JSON.stringify(plain));
+  } catch {
+    // ignore
+  }
+}
+
+export async function deleteProfilePersistent(userId: string): Promise<void> {
+  try {
+    localStorage.removeItem(`ck_profile_${userId}`);
+  } catch {
+    // ignore
+  }
+  const db = await openDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROFILES, 'readwrite');
+      tx.objectStore(STORE_PROFILES).delete(userId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
