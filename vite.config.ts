@@ -12,16 +12,26 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+      includeAssets: [
+        'icon.svg',
+        'apple-touch-icon.png',
+        'pwa-192x192.png',
+        'pwa-512x512.png',
+        'pwa-maskable-512x512.png',
+      ],
       manifest: {
         id: BASE,
         name: 'ChatKing | چت کینگ',
         short_name: 'ChatKing',
-        description: 'پیام‌رسان موبایلی واقعی با تماس صوتی زنده و ورود بدون شماره موبایل — ساخته‌شده با Vue 3 و Next.js Relay',
+        description: 'پیام‌رسان موبایلی واقعی با صفحه عمومی دائمی، تماس صوتی زنده و ورود با آیدی یکتا',
+        lang: 'fa',
+        dir: 'rtl',
         theme_color: '#0B0F17',
         background_color: '#0B0F17',
         display: 'standalone',
+        display_override: ['standalone', 'minimal-ui'],
         orientation: 'portrait-primary',
+        categories: ['social', 'communication'],
         start_url: BASE,
         scope: BASE,
         icons: [
@@ -46,6 +56,8 @@ export default defineConfig({
         ],
       },
       workbox: {
+        skipWaiting: true,
+        clientsClaim: true,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
         runtimeCaching: [
           {

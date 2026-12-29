@@ -1,9 +1,32 @@
+export const RESERVED_USER_IDS = new Set([
+  'admin',
+  'administrator',
+  'root',
+  'system',
+  'chatking',
+  'public',
+  'global',
+  'saved',
+  'support',
+  'official',
+  'owner',
+  'vault',
+  'bot',
+  'mod',
+  'moderator',
+]);
+
 export function normalizeUserId(raw: string): string {
   return raw
     .trim()
     .replace(/^@+/, '')
     .toLowerCase()
     .replace(/[^a-z0-9_.-]/g, '');
+}
+
+export function isReservedUserId(raw: string): boolean {
+  const id = normalizeUserId(raw);
+  return RESERVED_USER_IDS.has(id) || id === '__public__';
 }
 
 export async function hashPassword(password: string, userId: string): Promise<string> {
@@ -97,7 +120,9 @@ export function getInitials(name: string): string {
 export function playUiTone(kind: 'message' | 'send' | 'connect', enabled: boolean) {
   if (!enabled || typeof window === 'undefined') return;
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const osc = ctx.createOscillator();
@@ -105,7 +130,6 @@ export function playUiTone(kind: 'message' | 'send' | 'connect', enabled: boolea
     osc.connect(gain);
     gain.connect(ctx.destination);
     const now = ctx.currentTime;
-
     if (kind === 'message') {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(660, now);
@@ -131,7 +155,6 @@ export function playUiTone(kind: 'message' | 'send' | 'connect', enabled: boolea
       osc.start(now);
       osc.stop(now + 0.25);
     }
-
     setTimeout(() => ctx.close().catch(() => {}), 350);
   } catch {
     // Ignore autoplay blocks

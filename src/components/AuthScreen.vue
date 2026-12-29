@@ -1,7 +1,21 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
-import { Crown, Camera, Eye, EyeOff, Globe, Moon, Sun, Smartphone, Trash2, ShieldCheck } from 'lucide-vue-next';
-import { compressImageFile, hashPassword, normalizeUserId } from '../services/crypto';
+import {
+  Crown,
+  Camera,
+  Eye,
+  EyeOff,
+  Globe,
+  Moon,
+  Sun,
+  Smartphone,
+  Trash2,
+  ShieldCheck,
+  CheckCircle2,
+  XCircle,
+  Loader2,
+} from 'lucide-vue-next';
+import { compressImageFile, hashPassword, isReservedUserId, normalizeUserId } from '../services/crypto';
 import { COPY } from '../services/i18n';
 import type { AppLang, AppTheme, ConnectionState, UserProfile } from '../types/chat';
 
@@ -9,9 +23,11 @@ const props = defineProps<{
   lang: AppLang;
   theme: AppTheme;
   connectionState: ConnectionState;
+  directorySynced: boolean;
   directory: Record<string, UserProfile>;
   canInstall: boolean;
   isInstalled: boolean;
+  waitForSync: () => Promise<void>;
 }>();
 
 const emit = defineEmits<{
@@ -22,7 +38,6 @@ const emit = defineEmits<{
 }>();
 
 const t = computed(() => COPY[props.lang]);
-
 const mode = ref<'register' | 'login'>('register');
 const displayName = ref('');
 const userIdRaw = ref('');
@@ -34,10 +49,52 @@ const errorMsg = ref('');
 const busy = ref(false);
 
 const normalizedPreview = computed(() => normalizeUserId(userIdRaw.value));
+
+const isLocalProfileTaken = (id: string): boolean => {
+  if (!id) return false;
+  if (props.directory[id]) return true;
+  try {
+    return !!localStorage.getItem(`ck_profile_${id}`);
+  } catch {
+    return false;
+  }
+};
+
 const existingAccount = computed(() => {
   const id = normalizedPreview.value;
-  return id ? props.directory[id] : undefined;
+  if (!id) return undefined;
+  if (props.directory[id]) return props.directory[id];
+  try {
+    const raw = localStorage.getItem(`ck_profile_${id}`);
+    return raw ? (JSON.parse(raw) as UserProfile) : undefined;
+  } catch {
+    return undefined;
+  }
 });
+
+const isReservedId = computed(() => {
+  const id = normalizedPreview.value;
+  return id.length >= 3 && isReservedUserId(id);
+});
+
+const registerIdStatus = computed<'idle' | 'short' | 'reserved' | 'taken' | 'checking' | 'available'>(() => {
+  if (mode.value !== 'register') return 'idle';
+  const id = normalizedPreview.value;
+  if (!id) return 'idle';
+  if (id.length < 3) return 'short';
+  if (isReservedId.value) return 'reserved';
+  if (existingAccount.value) return 'taken';
+  if (!props.directorySynced && props.connectionState === 'connecting') return 'checking';
+  return 'available';
+});
+
+const registerBlocked = computed(
+  () =>
+    mode.value === 'register' &&
+    (registerIdStatus.value === 'taken' ||
+      registerIdStatus.value === 'reserved' ||
+      registerIdStatus.value === 'short')
+);
 
 async function handleAvatarSelect(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -46,7 +103,8 @@ async function handleAvatarSelect(event: Event) {
   try {
     avatarDataUrl.value = await compressImageFile(file, 180, 0.78, true);
   } catch {
-    errorMsg.value = 'تصویر انتخاب‌شده قابل پردازش نیست.';
+    errorMsg.value =
+      props.lang === 'fa' ? 'تصویر انتخاب‌شده قابل پردازش نیست.' : 'Selected image could not be processed.';
   }
   input.value = '';
 }
@@ -65,6 +123,11 @@ async function handleSubmit() {
 
   busy.value = true;
   try {
+    // Wait briefly for cloud user directory sync so duplicate IDs are strictly caught across devices
+    if (!props.directorySynced) {
+      await props.waitForSync();
+    }
+
     const passHash = await hashPassword(password.value, id);
     const dirRecord = props.directory[id];
 
@@ -72,13 +135,11 @@ async function handleSubmit() {
       if (dirRecord) {
         if (dirRecord.passwordHash !== passHash) {
           errorMsg.value = t.value.errBadLogin;
-          busy.value = false;
           return;
         }
         emit('authenticated', dirRecord, false);
         return;
       }
-      // Also check local cached account fallback when offline
       const cachedRaw = localStorage.getItem(`ck_profile_${id}`);
       if (cachedRaw) {
         const cached = JSON.parse(cachedRaw) as UserProfile;
@@ -87,28 +148,26 @@ async function handleSubmit() {
           return;
         }
         errorMsg.value = t.value.errBadLogin;
-        busy.value = false;
         return;
       }
-      errorMsg.value = props.lang === 'fa' ? 'حسابی با این آیدی یافت نشد. می‌توانید ثبت‌نام کنید.' : 'ID not found. Switch to Create Account.';
-      busy.value = false;
+      errorMsg.value =
+        props.lang === 'fa'
+          ? 'حسابی با این آیدی یافت نشد. می‌توانید در تب «ساخت حساب جدید» ثبت‌نام کنید.'
+          : 'ID not found. Switch to Create Account to register.';
       return;
     }
 
-    // Register mode
+    // Strict Register mode: NEVER allow duplicate or reserved usernames
     if (!displayName.value.trim()) {
       errorMsg.value = t.value.errNameReq;
-      busy.value = false;
       return;
     }
-    if (dirRecord) {
-      if (dirRecord.passwordHash === passHash) {
-        // Same credentials -> log them in seamlessly
-        emit('authenticated', dirRecord, false);
-        return;
-      }
+    if (isReservedUserId(id)) {
+      errorMsg.value = t.value.errReservedId;
+      return;
+    }
+    if (isLocalProfileTaken(id)) {
       errorMsg.value = t.value.errTakenId;
-      busy.value = false;
       return;
     }
 
@@ -182,23 +241,25 @@ async function handleSubmit() {
           <ShieldCheck class="w-4 h-4" />
           <span>{{ t.noPhoneBadge }}</span>
         </p>
-
         <h1 class="text-3xl sm:text-5xl font-extrabold leading-tight tracking-tight" style="text-wrap: balance;">
-          {{ lang === 'fa' ? 'گفتگو و تماس صوتی زنده با هویت اختصاصی شما' : 'Live Voice & Instant Messaging Without a Phone Number' }}
+          {{
+            lang === 'fa'
+              ? 'گفتگو در صفحه عمومی و تماس صوتی زنده با هویت اختصاصی شما'
+              : 'Public Feed, Live Voice & Persistent Messaging Without a Phone Number'
+          }}
         </h1>
-
         <p class="text-sm sm:text-base text-slate-600 dark:text-slate-400 max-w-xl mx-auto lg:mx-0 leading-relaxed">
           {{ t.authSubtitle }}
         </p>
 
         <div class="grid grid-cols-3 gap-3 pt-2 max-w-md mx-auto lg:mx-0 text-start">
           <div class="p-3.5 rounded-2xl bg-white dark:bg-[#131A26] border border-slate-200/80 dark:border-slate-800/90">
-            <p class="text-xs text-slate-500 dark:text-slate-400">{{ lang === 'fa' ? 'هویت' : 'Identity' }}</p>
-            <p class="text-sm font-bold mt-1 font-latin">@ID + Pass</p>
+            <p class="text-xs text-slate-500 dark:text-slate-400">{{ lang === 'fa' ? 'آیدی یکتا' : 'Unique ID' }}</p>
+            <p class="text-sm font-bold mt-1 font-latin text-end lg:text-start" dir="ltr">@ID + Pass</p>
           </div>
           <div class="p-3.5 rounded-2xl bg-white dark:bg-[#131A26] border border-slate-200/80 dark:border-slate-800/90">
-            <p class="text-xs text-slate-500 dark:text-slate-400">{{ lang === 'fa' ? 'تماس زنده' : 'Voice Call' }}</p>
-            <p class="text-sm font-bold mt-1">WebRTC HD</p>
+            <p class="text-xs text-slate-500 dark:text-slate-400">{{ lang === 'fa' ? 'ذخیره دائمی' : 'Persistent' }}</p>
+            <p class="text-sm font-bold mt-1">{{ lang === 'fa' ? 'ابری + آفلاین' : 'Cloud + IDB' }}</p>
           </div>
           <div class="p-3.5 rounded-2xl bg-white dark:bg-[#131A26] border border-slate-200/80 dark:border-slate-800/90">
             <p class="text-xs text-slate-500 dark:text-slate-400">{{ lang === 'fa' ? 'شبکه' : 'Relay' }}</p>
@@ -211,59 +272,93 @@ async function handleSubmit() {
             </p>
           </div>
         </div>
+
+        <!-- Prominent Mobile Web App Install CTA -->
+        <button
+          v-if="!isInstalled"
+          type="button"
+          @click="emit('install-app')"
+          class="w-full max-w-md mx-auto lg:mx-0 flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-white dark:bg-[#131A26] border border-amber-500/30 hover:border-amber-500/60 transition text-start"
+        >
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-10 h-10 rounded-xl accent-soft-bg accent-text flex items-center justify-center shrink-0">
+              <Smartphone class="w-5 h-5" />
+            </div>
+            <div class="min-w-0">
+              <p class="text-xs font-extrabold truncate">{{ t.installBannerTitle }}</p>
+              <p class="text-[11px] text-slate-500 dark:text-slate-400 truncate">{{ t.installBannerSub }}</p>
+            </div>
+          </div>
+          <span class="px-3 py-1.5 rounded-xl accent-bg text-[11px] font-bold shrink-0">
+            {{ lang === 'fa' ? 'نصب' : 'Install' }}
+          </span>
+        </button>
       </section>
 
-      <!-- Right Auth Card -->
+      <!-- Right Auth Form Card -->
       <section class="lg:col-span-6 w-full max-w-md mx-auto">
-        <div class="rounded-3xl bg-white/95 dark:bg-[#111827]/90 backdrop-blur-xl border border-slate-200/90 dark:border-white/[0.09] p-5 sm:p-7 shadow-2xl shadow-black/10 dark:shadow-black/60">
-          <!-- Mode Switcher -->
-          <div class="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 dark:bg-[#0B0F17] mb-5">
+        <div class="rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 shadow-xl shadow-black/5 dark:shadow-black/40 p-5 sm:p-7 space-y-5">
+          <!-- Mode Tabs -->
+          <div class="grid grid-cols-2 p-1 rounded-2xl bg-slate-100 dark:bg-[#0B0F17] gap-1">
             <button
               type="button"
               @click="mode = 'register'; errorMsg = ''"
-              class="min-h-[44px] rounded-xl text-sm font-bold transition"
-              :class="mode === 'register' ? 'accent-bg shadow-sm' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'"
+              class="min-h-[42px] rounded-xl text-xs sm:text-sm font-bold transition"
+              :class="
+                mode === 'register'
+                  ? 'accent-bg shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              "
             >
               {{ t.registerTab }}
             </button>
             <button
               type="button"
               @click="mode = 'login'; errorMsg = ''"
-              class="min-h-[44px] rounded-xl text-sm font-bold transition"
-              :class="mode === 'login' ? 'accent-bg shadow-sm' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'"
+              class="min-h-[42px] rounded-xl text-xs sm:text-sm font-bold transition"
+              :class="
+                mode === 'login'
+                  ? 'accent-bg shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              "
             >
               {{ t.loginTab }}
             </button>
           </div>
 
           <form @submit.prevent="handleSubmit" class="space-y-4">
-            <!-- Avatar Picker on Register -->
+            <!-- Avatar Picker (Register) -->
             <div v-if="mode === 'register'" class="flex items-center gap-4">
-              <label class="relative cursor-pointer group shrink-0">
-                <div class="w-16 h-16 rounded-2xl overflow-hidden bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-700 flex items-center justify-center">
-                  <img v-if="avatarDataUrl" :src="avatarDataUrl" alt="Profile" class="w-full h-full object-cover" />
-                  <Camera v-else class="w-6 h-6 text-slate-400 group-hover:accent-text transition" />
+              <div class="relative shrink-0">
+                <div class="w-16 h-16 rounded-2xl overflow-hidden bg-slate-100 dark:bg-[#0B0F17] border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center">
+                  <img
+                    v-if="avatarDataUrl"
+                    :src="avatarDataUrl"
+                    alt="Profile preview"
+                    class="w-full h-full object-cover"
+                  />
+                  <Camera v-else class="w-6 h-6 text-slate-400" />
                 </div>
-                <input type="file" accept="image/*" class="hidden" @change="handleAvatarSelect" />
-              </label>
-              <div class="flex-1 min-w-0">
-                <p class="text-sm font-semibold">{{ t.pickAvatar }}</p>
-                <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  {{ lang === 'fa' ? 'در پروفایل و تماس‌های شما نمایش داده می‌شود' : 'Visible to your contacts & during calls' }}
-                </p>
+              </div>
+              <div class="flex-1 min-w-0 space-y-1.5">
+                <label class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold accent-soft-bg accent-text cursor-pointer hover:opacity-90">
+                  <Camera class="w-3.5 h-3.5" />
+                  <span>{{ t.pickAvatar }}</span>
+                  <input type="file" accept="image/*" class="hidden" @change="handleAvatarSelect" />
+                </label>
                 <button
                   v-if="avatarDataUrl"
                   type="button"
                   @click="avatarDataUrl = ''"
-                  class="mt-1 text-xs text-rose-500 hover:underline inline-flex items-center gap-1"
+                  class="ms-2 inline-flex items-center gap-1 text-xs text-rose-500 hover:underline"
                 >
-                  <Trash2 class="w-3 h-3" />
+                  <Trash2 class="w-3.5 h-3.5" />
                   <span>{{ t.removeAvatar }}</span>
                 </button>
               </div>
             </div>
 
-            <!-- Display Name -->
+            <!-- Display Name (Register) -->
             <div v-if="mode === 'register'">
               <label class="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
                 {{ t.displayName }}
@@ -295,11 +390,37 @@ async function handleSubmit() {
                 dir="ltr"
                 autocomplete="username"
                 :placeholder="t.userIdPh"
-                class="w-full min-h-[46px] px-3.5 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800 text-sm font-latin focus:outline-none focus:ring-2 focus:ring-amber-500/40"
+                class="w-full min-h-[46px] px-3.5 rounded-xl bg-slate-50 dark:bg-[#0B0F17] border text-sm font-latin focus:outline-none focus:ring-2 focus:ring-amber-500/40"
+                :class="
+                  mode === 'register' && (registerIdStatus === 'taken' || registerIdStatus === 'reserved')
+                    ? 'border-rose-500'
+                    : mode === 'register' && registerIdStatus === 'available'
+                      ? 'border-emerald-500/70'
+                      : 'border-slate-200 dark:border-slate-800'
+                "
               />
-              <p v-if="mode === 'register' && existingAccount" class="mt-1 text-xs text-amber-500">
-                {{ lang === 'fa' ? 'این آیدی قبلاً ثبت شده — با وارد کردن رمز صحیح وارد شوید.' : 'ID exists — enter matching password to sign in.' }}
-              </p>
+              <!-- Live Duplicate Check Status -->
+              <div v-if="mode === 'register' && registerIdStatus !== 'idle'" class="mt-1.5">
+                <p v-if="registerIdStatus === 'taken'" class="text-xs text-rose-500 font-semibold flex items-center gap-1.5">
+                  <XCircle class="w-3.5 h-3.5 shrink-0" />
+                  <span>{{ t.errTakenId }}</span>
+                </p>
+                <p v-else-if="registerIdStatus === 'reserved'" class="text-xs text-rose-500 font-semibold flex items-center gap-1.5">
+                  <XCircle class="w-3.5 h-3.5 shrink-0" />
+                  <span>{{ t.errReservedId }}</span>
+                </p>
+                <p v-else-if="registerIdStatus === 'short'" class="text-xs text-amber-500 flex items-center gap-1.5">
+                  <span>{{ t.errShortId }}</span>
+                </p>
+                <p v-else-if="registerIdStatus === 'checking'" class="text-xs text-slate-400 flex items-center gap-1.5">
+                  <Loader2 class="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>{{ t.idChecking }}</span>
+                </p>
+                <p v-else-if="registerIdStatus === 'available'" class="text-xs text-emerald-500 font-semibold flex items-center gap-1.5">
+                  <CheckCircle2 class="w-3.5 h-3.5 shrink-0" />
+                  <span>{{ t.idAvailable }}</span>
+                </p>
+              </div>
             </div>
 
             <!-- Password -->
@@ -349,10 +470,11 @@ async function handleSubmit() {
 
             <button
               type="submit"
-              :disabled="busy"
-              class="w-full min-h-[48px] rounded-xl accent-bg font-bold text-sm shadow-lg shadow-amber-500/15 hover:opacity-95 active:scale-[0.99] transition disabled:opacity-60"
+              :disabled="busy || registerBlocked"
+              class="w-full min-h-[48px] rounded-xl accent-bg font-bold text-sm shadow-lg shadow-amber-500/15 hover:opacity-95 active:scale-[0.99] transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
             >
-              {{ mode === 'register' ? t.submitRegister : t.submitLogin }}
+              <Loader2 v-if="busy" class="w-4 h-4 animate-spin" />
+              <span>{{ mode === 'register' ? t.submitRegister : t.submitLogin }}</span>
             </button>
           </form>
         </div>
@@ -361,7 +483,7 @@ async function handleSubmit() {
 
     <!-- Quiet Creator Footer -->
     <footer class="max-w-5xl w-full mx-auto text-center py-2 text-xs text-slate-500 dark:text-slate-500">
-      <span>ChatKing · Vue 3 + WebRTC + Next.js Relay</span>
+      <span>ChatKing · Vue 3 + WebRTC + IndexedDB + PWA</span>
       <span class="mx-1.5">·</span>
       <a href="https://github.com/amiraliSite" target="_blank" rel="noopener noreferrer" class="hover:underline accent-text font-semibold">
         AMIR KING

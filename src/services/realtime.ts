@@ -1,6 +1,7 @@
 import mqtt, { type MqttClient } from 'mqtt';
 import type {
   AuditEntry,
+  ChatMessage,
   ConnectionState,
   InboxWirePacket,
   PresenceInfo,
@@ -14,12 +15,22 @@ const CLOUD_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
 ];
+// Keep retained payloads safely under public MQTT broker message limits
+const MAX_RETAINED_BYTES = 420_000;
 
 export interface RealtimeListeners {
   onConnectionChange?: (state: ConnectionState, endpoint: string) => void;
+  onDirectorySynced?: () => void;
   onUserDirectoryUpdate?: (profile: UserProfile) => void;
   onPresenceUpdate?: (presence: PresenceInfo) => void;
   onInboxPacket?: (packet: InboxWirePacket) => void;
+  onPublicMessage?: (msg: ChatMessage) => void;
+  onPublicMessageDelete?: (msgId: string) => void;
+  onPublicReaction?: (data: { messageId: string; fromId: string; emoji: string }) => void;
+  onPublicTyping?: (data: { fromId: string; fromName: string; isTyping: boolean }) => void;
+  onHistoryMessage?: (msg: ChatMessage) => void;
+  onHistoryMessageDelete?: (msgId: string) => void;
+  onHistoryReaction?: (data: { messageId: string; fromId: string; emoji: string }) => void;
   onRTCSignal?: (signal: RTCSignalPacket) => void;
   onAuditEntry?: (entry: AuditEntry) => void;
 }
@@ -33,10 +44,13 @@ export class ChatKingRealtime {
   private customUrl = '';
   private heartbeatTimer: number | null = null;
   private reconnectTimer: number | null = null;
+  private syncTimer: number | null = null;
   private listeners: RealtimeListeners = {};
   private outboxQueue: Array<{ topic: string; payload: string; retain?: boolean }> = [];
   private disposed = false;
   private auditSubscribed = false;
+  private isConnected = false;
+  private syncWaiters: Array<() => void> = [];
 
   public setListeners(listeners: RealtimeListeners) {
     this.listeners = listeners;
@@ -49,14 +63,36 @@ export class ChatKingRealtime {
     }
   }
 
+  public async waitForInitialSync(timeoutMs = 1800): Promise<void> {
+    if (this.isConnected) {
+      await new Promise((r) => setTimeout(r, 250));
+      return;
+    }
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      this.syncWaiters.push(done);
+    });
+  }
+
+  private resolveSyncWaiters() {
+    this.listeners.onDirectorySynced?.();
+    const pending = [...this.syncWaiters];
+    this.syncWaiters = [];
+    for (const fn of pending) fn();
+  }
+
   public connect(userId: string, mode: RelayMode = 'cloud', customUrl = '', includeAudit = false) {
     this.disconnect();
     this.disposed = false;
+    this.isConnected = false;
     this.currentUserId = userId;
     this.mode = mode;
     this.customUrl = customUrl.trim();
     if (includeAudit) this.auditSubscribed = true;
-
     if (mode === 'nextjs' && this.customUrl) {
       this.connectCustomWS(this.customUrl);
     } else {
@@ -92,23 +128,37 @@ export class ChatKingRealtime {
           }
         : undefined,
     });
-
     this.mqttClient = client;
 
     client.on('connect', () => {
+      this.isConnected = true;
       this.listeners.onConnectionChange?.('connected', brokerUrl);
+
+      // Always subscribe to global persistent user directory & presence
       client.subscribe(`${NAMESPACE}/users/+`, { qos: 1 });
       client.subscribe(`${NAMESPACE}/presence/+`, { qos: 0 });
+
+      // Global persistent Public Room
+      client.subscribe(`${NAMESPACE}/public_v1/+`, { qos: 1 });
+      client.subscribe(`${NAMESPACE}/public_react_v1/+`, { qos: 1 });
+      client.subscribe(`${NAMESPACE}/public_typing_v1`, { qos: 0 });
+
       if (this.auditSubscribed) {
         client.subscribe(`${NAMESPACE}/audit_v1/+`, { qos: 1 });
       }
       if (this.currentUserId) {
         client.subscribe(`${NAMESPACE}/inbox/${this.currentUserId}`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/rtc/${this.currentUserId}`, { qos: 1 });
+        // Persistent per-user DM + Saved Messages history sync
+        client.subscribe(`${NAMESPACE}/history/${this.currentUserId}/+`, { qos: 1 });
+        client.subscribe(`${NAMESPACE}/hreact/${this.currentUserId}/+`, { qos: 1 });
         this.publishPresence(true);
         this.startHeartbeat();
       }
       this.flushQueue();
+
+      if (this.syncTimer) window.clearTimeout(this.syncTimer);
+      this.syncTimer = window.setTimeout(() => this.resolveSyncWaiters(), 700);
     });
 
     client.on('reconnect', () => {
@@ -116,6 +166,7 @@ export class ChatKingRealtime {
     });
 
     client.on('offline', () => {
+      this.isConnected = false;
       this.listeners.onConnectionChange?.('offline', brokerUrl);
     });
 
@@ -130,12 +181,46 @@ export class ChatKingRealtime {
     client.on('message', (topic, messageBuf) => {
       try {
         const raw = messageBuf.toString('utf8');
+        if (topic.startsWith(`${NAMESPACE}/public_v1/`)) {
+          const msgId = topic.slice(`${NAMESPACE}/public_v1/`.length);
+          if (!raw) {
+            if (msgId) this.listeners.onPublicMessageDelete?.(msgId);
+            return;
+          }
+          const data = JSON.parse(raw) as ChatMessage;
+          if (data && data.id) this.listeners.onPublicMessage?.(data);
+          return;
+        }
+        if (topic.startsWith(`${NAMESPACE}/history/${this.currentUserId}/`)) {
+          const msgId = topic.slice(`${NAMESPACE}/history/${this.currentUserId}/`.length);
+          if (!raw) {
+            if (msgId) this.listeners.onHistoryMessageDelete?.(msgId);
+            return;
+          }
+          const data = JSON.parse(raw) as ChatMessage;
+          if (data && data.id) this.listeners.onHistoryMessage?.(data);
+          return;
+        }
+
         if (!raw) return;
         const data = JSON.parse(raw);
+
         if (topic.startsWith(`${NAMESPACE}/users/`)) {
           if (data && data.id) this.listeners.onUserDirectoryUpdate?.(data as UserProfile);
         } else if (topic.startsWith(`${NAMESPACE}/presence/`)) {
           if (data && data.id) this.listeners.onPresenceUpdate?.(data as PresenceInfo);
+        } else if (topic.startsWith(`${NAMESPACE}/public_react_v1/`)) {
+          if (data && data.messageId && data.fromId && data.emoji) {
+            this.listeners.onPublicReaction?.(data);
+          }
+        } else if (topic === `${NAMESPACE}/public_typing_v1`) {
+          if (data && data.fromId && data.fromId !== this.currentUserId) {
+            this.listeners.onPublicTyping?.(data);
+          }
+        } else if (topic.startsWith(`${NAMESPACE}/hreact/${this.currentUserId}/`)) {
+          if (data && data.messageId && data.fromId && data.emoji) {
+            this.listeners.onHistoryReaction?.(data);
+          }
         } else if (topic.startsWith(`${NAMESPACE}/audit_v1/`)) {
           if (data && data.eventId) this.listeners.onAuditEntry?.(data as AuditEntry);
         } else if (topic === `${NAMESPACE}/inbox/${this.currentUserId}`) {
@@ -155,15 +240,18 @@ export class ChatKingRealtime {
     try {
       const ws = new WebSocket(wsUrl);
       this.wsClient = ws;
-
       ws.onopen = () => {
+        this.isConnected = true;
         this.listeners.onConnectionChange?.('connected', wsUrl);
         ws.send(JSON.stringify({ channel: 'register', userId: this.currentUserId }));
-        this.publishPresence(true);
-        this.startHeartbeat();
+        if (this.currentUserId) {
+          this.publishPresence(true);
+          this.startHeartbeat();
+        }
         this.flushQueue();
+        if (this.syncTimer) window.clearTimeout(this.syncTimer);
+        this.syncTimer = window.setTimeout(() => this.resolveSyncWaiters(), 400);
       };
-
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(String(event.data));
@@ -172,19 +260,34 @@ export class ChatKingRealtime {
           if (msg.channel === 'audit') this.listeners.onAuditEntry?.(msg.payload);
           if (msg.channel === 'inbox') this.listeners.onInboxPacket?.(msg.payload);
           if (msg.channel === 'rtc') this.listeners.onRTCSignal?.(msg.payload);
+          if (msg.channel === 'public') {
+            if (msg.deleted && msg.id) this.listeners.onPublicMessageDelete?.(msg.id);
+            else if (msg.payload) this.listeners.onPublicMessage?.(msg.payload);
+          }
+          if (msg.channel === 'public_react') this.listeners.onPublicReaction?.(msg.payload);
+          if (msg.channel === 'public_typing') {
+            if (msg.payload?.fromId !== this.currentUserId) {
+              this.listeners.onPublicTyping?.(msg.payload);
+            }
+          }
+          if (msg.channel === 'history') {
+            if (msg.deleted && msg.id) this.listeners.onHistoryMessageDelete?.(msg.id);
+            else if (msg.payload) this.listeners.onHistoryMessage?.(msg.payload);
+          }
+          if (msg.channel === 'hreact') this.listeners.onHistoryReaction?.(msg.payload);
         } catch {
           // ignore
         }
       };
-
       ws.onclose = () => {
+        this.isConnected = false;
         if (!this.disposed) {
           this.listeners.onConnectionChange?.('reconnecting', wsUrl);
           this.reconnectTimer = window.setTimeout(() => this.connectCustomWS(wsUrl), 3500);
         }
       };
-
       ws.onerror = () => {
+        this.isConnected = false;
         this.listeners.onConnectionChange?.('offline', wsUrl);
       };
     } catch {
@@ -192,22 +295,31 @@ export class ChatKingRealtime {
     }
   }
 
-  private publish(topic: string, payloadObj: unknown, retain = false) {
-    const payload = JSON.stringify(payloadObj);
+  private publishRaw(topic: string, payload: string, retain = false) {
+    if (retain && payload.length > MAX_RETAINED_BYTES) {
+      // Skip oversized retained payload to avoid broker disconnect; local IndexedDB still keeps it
+      return;
+    }
     if (this.mode === 'nextjs' && this.wsClient) {
       if (this.wsClient.readyState === WebSocket.OPEN) {
-        this.wsClient.send(JSON.stringify({ topic, payload: payloadObj, retain }));
+        this.wsClient.send(
+          JSON.stringify({ topic, payload: payload ? JSON.parse(payload) : null, retain })
+        );
       } else {
         this.outboxQueue.push({ topic, payload, retain });
       }
       return;
     }
-
     if (this.mqttClient && this.mqttClient.connected) {
       this.mqttClient.publish(topic, payload, { qos: 1, retain });
     } else {
       this.outboxQueue.push({ topic, payload, retain });
     }
+  }
+
+  private publish(topic: string, payloadObj: unknown, retain = false) {
+    const payload = JSON.stringify(payloadObj);
+    this.publishRaw(topic, payload, retain);
   }
 
   private flushQueue() {
@@ -216,7 +328,13 @@ export class ChatKingRealtime {
     this.outboxQueue = [];
     for (const item of queued) {
       if (this.mode === 'nextjs' && this.wsClient?.readyState === WebSocket.OPEN) {
-        this.wsClient.send(JSON.stringify({ topic: item.topic, payload: JSON.parse(item.payload), retain: item.retain }));
+        this.wsClient.send(
+          JSON.stringify({
+            topic: item.topic,
+            payload: item.payload ? JSON.parse(item.payload) : null,
+            retain: item.retain,
+          })
+        );
       } else if (this.mqttClient?.connected) {
         this.mqttClient.publish(item.topic, item.payload, { qos: 1, retain: !!item.retain });
       }
@@ -249,6 +367,42 @@ export class ChatKingRealtime {
     this.publish(`${NAMESPACE}/audit_v1/${entry.eventId}`, entry, true);
   }
 
+  public publishPublicMessage(msg: ChatMessage) {
+    this.publish(`${NAMESPACE}/public_v1/${msg.id}`, msg, true);
+  }
+
+  public deletePublicMessage(msgId: string) {
+    this.publishRaw(`${NAMESPACE}/public_v1/${msgId}`, '', true);
+  }
+
+  public publishPublicReaction(messageId: string, fromId: string, emoji: string) {
+    this.publish(
+      `${NAMESPACE}/public_react_v1/${messageId}_${fromId}`,
+      { messageId, fromId, emoji },
+      true
+    );
+  }
+
+  public publishPublicTyping(fromId: string, fromName: string, isTyping: boolean) {
+    this.publish(`${NAMESPACE}/public_typing_v1`, { fromId, fromName, isTyping }, false);
+  }
+
+  public publishHistoryMessage(ownerUserId: string, msg: ChatMessage) {
+    this.publish(`${NAMESPACE}/history/${ownerUserId}/${msg.id}`, msg, true);
+  }
+
+  public deleteHistoryMessage(ownerUserId: string, msgId: string) {
+    this.publishRaw(`${NAMESPACE}/history/${ownerUserId}/${msgId}`, '', true);
+  }
+
+  public publishHistoryReaction(ownerUserId: string, messageId: string, fromId: string, emoji: string) {
+    this.publish(
+      `${NAMESPACE}/hreact/${ownerUserId}/${messageId}_${fromId}`,
+      { messageId, fromId, emoji },
+      true
+    );
+  }
+
   public sendInboxPacket(targetUserId: string, packet: InboxWirePacket) {
     this.publish(`${NAMESPACE}/inbox/${targetUserId}`, packet, false);
   }
@@ -259,6 +413,11 @@ export class ChatKingRealtime {
 
   public disconnect() {
     this.disposed = true;
+    this.isConnected = false;
+    if (this.syncTimer) {
+      window.clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
     if (this.heartbeatTimer) {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { Crown, MessageCircle, Phone, Settings, Users, Smartphone, X } from 'lucide-vue-next';
+import { Crown, Globe, MessageCircle, Phone, Settings, Users, Smartphone, X } from 'lucide-vue-next';
 import AdminVault from './components/AdminVault.vue';
 import AuthScreen from './components/AuthScreen.vue';
 import AvatarBadge from './components/AvatarBadge.vue';
@@ -20,19 +20,34 @@ import {
   isSecretAdminHash,
   isVaultLockedOut,
 } from './services/security';
+import {
+  loadAllProfilesPersistent,
+  loadAuditPersistent,
+  loadCallsPersistent,
+  loadChatsPersistent,
+  loadPublicMessagesPersistent,
+  loadUnreadPersistent,
+  saveAuditPersistent,
+  saveCallsPersistent,
+  saveChatsPersistent,
+  saveProfilePersistent,
+  savePublicMessagesPersistent,
+  saveUnreadPersistent,
+} from './services/storage';
 import { VoiceCallEngine } from './services/webrtc';
-import type {
-  ActiveCallState,
-  AuditEntry,
-  AuditEventType,
-  CallRecord,
-  ChatMessage,
-  ConnectionState,
-  MainTab,
-  PresenceInfo,
-  RTCSignalPacket,
-  UserProfile,
-  UserSettings,
+import {
+  PUBLIC_ROOM_ID,
+  type ActiveCallState,
+  type AuditEntry,
+  type AuditEventType,
+  type CallRecord,
+  type ChatMessage,
+  type ConnectionState,
+  type MainTab,
+  type PresenceInfo,
+  type RTCSignalPacket,
+  type UserProfile,
+  type UserSettings,
 } from './types/chat';
 
 const SETTINGS_KEY = 'ck_settings_v1';
@@ -46,7 +61,7 @@ const defaultSettings: UserSettings = {
   soundEnabled: true,
   vibrationEnabled: true,
   relayMode: 'cloud',
-  customServerUrl: 'ws://localhost:3000/ws',
+  customServerUrl: '',
 };
 
 function loadSettings(): UserSettings {
@@ -59,7 +74,7 @@ function loadSettings(): UserSettings {
   return { ...defaultSettings };
 }
 
-function loadAuditLog(): AuditEntry[] {
+function loadAuditLogSync(): AuditEntry[] {
   try {
     const raw = localStorage.getItem(AUDIT_KEY);
     if (raw) return JSON.parse(raw) as AuditEntry[];
@@ -74,25 +89,28 @@ const currentUser = ref<UserProfile | null>(null);
 const activeTab = ref<MainTab>('chats');
 const activePeerId = ref<string | null>(null);
 const isAdminVaultRoute = ref(false);
+const directorySynced = ref(false);
 
 const directory = ref<Record<string, UserProfile>>({});
 const presenceMap = ref<Record<string, PresenceInfo>>({});
 const typingMap = ref<Record<string, boolean>>({});
+const publicTypingUsers = ref<Record<string, { name: string; timer: number }>>({});
 const chatsMap = ref<Record<string, ChatMessage[]>>({});
+const publicMessages = ref<ChatMessage[]>([]);
+const publicUnread = ref(0);
 const unreadMap = ref<Record<string, number>>({});
 const callsLog = ref<CallRecord[]>([]);
-const auditEntries = ref<AuditEntry[]>(loadAuditLog());
-
+const auditEntries = ref<AuditEntry[]>(loadAuditLogSync());
 const connectionState = ref<ConnectionState>('connecting');
 const connectedEndpoint = ref('');
 const installHelpModal = ref<'none' | 'ios' | 'manual'>('none');
+const dismissInstallBanner = ref(false);
 
 const { canPromptInstall, isInstalled, isNetworkOnline, triggerInstall } = usePWAInstall();
 const t = computed(() => COPY[settings.value.lang]);
 
 const realtime = new ChatKingRealtime();
 const voiceEngine = new VoiceCallEngine();
-
 let pendingIncomingOffer: RTCSignalPacket | null = null;
 let callDurationTimer: number | null = null;
 
@@ -109,6 +127,28 @@ const callState = ref<ActiveCallState>({
   speakerBoost: true,
   errorMsg: '',
   spectrum: Array(12).fill(18),
+});
+
+const publicTypingLabel = computed(() => {
+  const names = Object.values(publicTypingUsers.value).map((x) => x.name);
+  if (!names.length) return '';
+  return settings.value.lang === 'fa'
+    ? `${names[0]} در حال نوشتن...`
+    : `${names[0]} is typing...`;
+});
+
+const memberCount = computed(() => {
+  const ids = new Set(Object.keys(directory.value));
+  if (currentUser.value) ids.add(currentUser.value.id);
+  return Math.max(1, ids.size);
+});
+
+const onlineCount = computed(() => {
+  let count = 0;
+  for (const [id, info] of Object.entries(presenceMap.value)) {
+    if (info?.online && id !== currentUser.value?.id) count++;
+  }
+  return count + (currentUser.value && connectionState.value === 'connected' ? 1 : 0);
 });
 
 function applyDomTheme() {
@@ -134,12 +174,8 @@ watch(
 
 function saveAuditEntry(entry: AuditEntry) {
   if (!auditEntries.value.some((e) => e.eventId === entry.eventId)) {
-    auditEntries.value = [entry, ...auditEntries.value].slice(0, 500);
-    try {
-      localStorage.setItem(AUDIT_KEY, JSON.stringify(auditEntries.value));
-    } catch {
-      // ignore quota
-    }
+    auditEntries.value = [entry, ...auditEntries.value].slice(0, 800);
+    saveAuditPersistent(auditEntries.value);
   }
 }
 
@@ -172,55 +208,165 @@ async function checkSecretRoute() {
   }
 }
 
-function accountStorageKey(suffix: string): string {
-  return `ck_acc_${currentUser.value?.id || 'guest'}_${suffix}`;
-}
+async function loadAccountData(userId: string) {
+  const [savedChats, savedUnread, savedCalls, savedPub] = await Promise.all([
+    loadChatsPersistent(userId),
+    loadUnreadPersistent(userId),
+    loadCallsPersistent(userId),
+    loadPublicMessagesPersistent(),
+  ]);
 
-function loadAccountData(userId: string) {
-  try {
-    const savedChats = localStorage.getItem(`ck_acc_${userId}_chats`);
-    chatsMap.value = savedChats ? JSON.parse(savedChats) : { [userId]: [] };
-    if (!chatsMap.value[userId]) {
-      chatsMap.value[userId] = [];
-    }
-    const savedUnread = localStorage.getItem(`ck_acc_${userId}_unread`);
-    unreadMap.value = savedUnread ? JSON.parse(savedUnread) : {};
-    const savedCalls = localStorage.getItem(`ck_acc_${userId}_calls`);
-    callsLog.value = savedCalls ? JSON.parse(savedCalls) : [];
-  } catch {
-    chatsMap.value = { [userId]: [] };
-    unreadMap.value = {};
-    callsLog.value = [];
+  const mergedChats: Record<string, ChatMessage[]> = { ...savedChats };
+  if (!mergedChats[userId]) mergedChats[userId] = [];
+  chatsMap.value = mergedChats;
+  unreadMap.value = savedUnread;
+  callsLog.value = savedCalls;
+
+  if (savedPub.length > 0) {
+    const byId = new Map<string, ChatMessage>();
+    for (const m of [...savedPub, ...publicMessages.value]) byId.set(m.id, m);
+    publicMessages.value = Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
   }
 }
 
 function persistChats() {
   if (!currentUser.value) return;
-  localStorage.setItem(accountStorageKey('chats'), JSON.stringify(chatsMap.value));
-  localStorage.setItem(accountStorageKey('unread'), JSON.stringify(unreadMap.value));
+  saveChatsPersistent(currentUser.value.id, chatsMap.value);
+  saveUnreadPersistent(currentUser.value.id, unreadMap.value);
+}
+
+function persistPublic() {
+  savePublicMessagesPersistent(publicMessages.value);
 }
 
 function persistCalls() {
   if (!currentUser.value) return;
-  localStorage.setItem(accountStorageKey('calls'), JSON.stringify(callsLog.value));
+  saveCallsPersistent(currentUser.value.id, callsLog.value);
 }
 
 function ensurePeerConversation(peerId: string) {
+  if (peerId === PUBLIC_ROOM_ID) return;
   if (!chatsMap.value[peerId]) {
     chatsMap.value = { ...chatsMap.value, [peerId]: [] };
     persistChats();
   }
 }
 
+function mergeProfileIntoDirectory(profile: UserProfile) {
+  if (!profile || !profile.id || profile.id === PUBLIC_ROOM_ID) return;
+  const existing = directory.value[profile.id];
+  // Protect original username owner from hijacking by newer duplicate registrations
+  if (
+    existing &&
+    profile.createdAt > existing.createdAt &&
+    profile.passwordHash !== existing.passwordHash
+  ) {
+    return;
+  }
+  if (!existing || profile.updatedAt >= existing.updatedAt) {
+    directory.value = { ...directory.value, [profile.id]: profile };
+    saveProfilePersistent(profile);
+  }
+}
+
+function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
+  if (!currentUser.value || !msg || !msg.id) return;
+  const myId = currentUser.value.id;
+  const peerId = msg.fromId === myId ? msg.toId : msg.fromId;
+  if (!peerId || peerId === PUBLIC_ROOM_ID) return;
+
+  ensurePeerConversation(peerId);
+  const list = chatsMap.value[peerId] || [];
+  const existingIdx = list.findIndex((m) => m.id === msg.id);
+  const isViewing = activeTab.value === 'chats' && activePeerId.value === peerId;
+
+  if (existingIdx >= 0) {
+    const existing = list[existingIdx];
+    const nextReactions = { ...(existing.reactions || {}), ...(msg.reactions || {}) };
+    const updated: ChatMessage = {
+      ...existing,
+      ...msg,
+      reactions: Object.keys(nextReactions).length > 0 ? nextReactions : undefined,
+      status: existing.status === 'seen' ? 'seen' : msg.status,
+    };
+    const nextList = [...list];
+    nextList[existingIdx] = updated;
+    chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+    persistChats();
+    return;
+  }
+
+  const nextMsg: ChatMessage = {
+    ...msg,
+    status: msg.fromId === myId ? msg.status : isViewing ? 'seen' : 'delivered',
+  };
+  const nextList = [...list, nextMsg].sort((a, b) => a.timestamp - b.timestamp);
+  chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+
+  if (markUnreadIfIncoming && !isViewing && msg.fromId !== myId) {
+    unreadMap.value = {
+      ...unreadMap.value,
+      [peerId]: (unreadMap.value[peerId] || 0) + 1,
+    };
+    playUiTone('message', settings.value.soundEnabled);
+    if (settings.value.vibrationEnabled && navigator.vibrate) {
+      navigator.vibrate(60);
+    }
+  }
+  persistChats();
+}
+
+function upsertPublicMessage(msg: ChatMessage, liveNotify = false) {
+  if (!msg || !msg.id) return;
+  const idx = publicMessages.value.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    const prev = publicMessages.value[idx];
+    const mergedReactions = { ...(prev.reactions || {}), ...(msg.reactions || {}) };
+    const next = [...publicMessages.value];
+    next[idx] = {
+      ...prev,
+      ...msg,
+      isPublic: true,
+      reactions: Object.keys(mergedReactions).length > 0 ? mergedReactions : undefined,
+    };
+    publicMessages.value = next;
+    persistPublic();
+    return;
+  }
+
+  publicMessages.value = [...publicMessages.value, { ...msg, isPublic: true }].sort(
+    (a, b) => a.timestamp - b.timestamp
+  );
+  persistPublic();
+
+  const isViewingPublic = activeTab.value === 'chats' && activePeerId.value === PUBLIC_ROOM_ID;
+  if (
+    liveNotify &&
+    currentUser.value &&
+    msg.fromId !== currentUser.value.id &&
+    !isViewingPublic &&
+    Date.now() - msg.timestamp < 30_000
+  ) {
+    publicUnread.value++;
+    playUiTone('message', settings.value.soundEnabled);
+    if (settings.value.vibrationEnabled && navigator.vibrate) {
+      navigator.vibrate(50);
+    }
+  }
+}
+
 function setupRealtime(userId: string) {
+  directorySynced.value = false;
   realtime.setListeners({
     onConnectionChange(state, endpoint) {
       connectionState.value = state;
       connectedEndpoint.value = endpoint;
     },
+    onDirectorySynced() {
+      directorySynced.value = true;
+    },
     onUserDirectoryUpdate(profile) {
-      directory.value = { ...directory.value, [profile.id]: profile };
-      localStorage.setItem(`ck_profile_${profile.id}`, JSON.stringify(profile));
+      mergeProfileIntoDirectory(profile);
     },
     onPresenceUpdate(presence) {
       presenceMap.value = { ...presenceMap.value, [presence.id]: presence };
@@ -228,37 +374,95 @@ function setupRealtime(userId: string) {
     onAuditEntry(entry) {
       saveAuditEntry(entry);
     },
+    onPublicMessage(msg) {
+      upsertPublicMessage(msg, true);
+    },
+    onPublicMessageDelete(msgId) {
+      publicMessages.value = publicMessages.value.filter((m) => m.id !== msgId);
+      persistPublic();
+    },
+    onPublicReaction(data) {
+      const idx = publicMessages.value.findIndex((m) => m.id === data.messageId);
+      if (idx < 0) return;
+      const target = publicMessages.value[idx];
+      const next = [...publicMessages.value];
+      next[idx] = {
+        ...target,
+        reactions: { ...(target.reactions || {}), [data.fromId]: data.emoji },
+      };
+      publicMessages.value = next;
+      persistPublic();
+    },
+    onPublicTyping(data) {
+      if (!data.fromId) return;
+      const prev = publicTypingUsers.value[data.fromId];
+      if (prev) window.clearTimeout(prev.timer);
+      if (!data.isTyping) {
+        const copy = { ...publicTypingUsers.value };
+        delete copy[data.fromId];
+        publicTypingUsers.value = copy;
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        const copy = { ...publicTypingUsers.value };
+        delete copy[data.fromId];
+        publicTypingUsers.value = copy;
+      }, 3000);
+      publicTypingUsers.value = {
+        ...publicTypingUsers.value,
+        [data.fromId]: { name: data.fromName || `@${data.fromId}`, timer },
+      };
+    },
+    onHistoryMessage(msg) {
+      upsertHistoryMessage(msg, false);
+    },
+    onHistoryMessageDelete(msgId) {
+      const nextMap: Record<string, ChatMessage[]> = {};
+      let changed = false;
+      for (const [peerId, list] of Object.entries(chatsMap.value)) {
+        const filtered = list.filter((m) => m.id !== msgId);
+        if (filtered.length !== list.length) changed = true;
+        nextMap[peerId] = filtered;
+      }
+      if (changed) {
+        chatsMap.value = nextMap;
+        persistChats();
+      }
+    },
+    onHistoryReaction(data) {
+      const nextMap: Record<string, ChatMessage[]> = {};
+      let changed = false;
+      for (const [peerId, list] of Object.entries(chatsMap.value)) {
+        const idx = list.findIndex((m) => m.id === data.messageId);
+        if (idx >= 0) {
+          changed = true;
+          const copy = [...list];
+          copy[idx] = {
+            ...copy[idx],
+            reactions: { ...(copy[idx].reactions || {}), [data.fromId]: data.emoji },
+          };
+          nextMap[peerId] = copy;
+        } else {
+          nextMap[peerId] = list;
+        }
+      }
+      if (changed) {
+        chatsMap.value = nextMap;
+        persistChats();
+      }
+    },
     onInboxPacket(packet) {
       if (!currentUser.value) return;
       if (packet.type === 'message') {
         const msg = packet.message;
-        const peerId = msg.fromId === currentUser.value.id ? msg.toId : msg.fromId;
         if (packet.senderProfile) {
-          directory.value = { ...directory.value, [packet.senderProfile.id]: packet.senderProfile };
+          mergeProfileIntoDirectory(packet.senderProfile);
         }
-        ensurePeerConversation(peerId);
-        const list = chatsMap.value[peerId] ?? [];
-        if (list.some((m) => m.id === msg.id)) return;
-
-        const isViewing = activeTab.value === 'chats' && activePeerId.value === peerId;
-        const nextMsg: ChatMessage = { ...msg, status: isViewing ? 'seen' : 'delivered' };
-        chatsMap.value = {
-          ...chatsMap.value,
-          [peerId]: [...list, nextMsg],
-        };
-
-        if (!isViewing && msg.fromId !== currentUser.value.id) {
-          unreadMap.value = {
-            ...unreadMap.value,
-            [peerId]: (unreadMap.value[peerId] || 0) + 1,
-          };
-          playUiTone('message', settings.value.soundEnabled);
-          if (settings.value.vibrationEnabled && navigator.vibrate) {
-            navigator.vibrate(60);
-          }
-        }
-
+        upsertHistoryMessage(msg, true);
         if (msg.fromId !== currentUser.value.id) {
+          const isViewing =
+            activeTab.value === 'chats' &&
+            activePeerId.value === (msg.fromId === currentUser.value.id ? msg.toId : msg.fromId);
           realtime.sendInboxPacket(msg.fromId, {
             type: 'ack',
             messageIds: [msg.id],
@@ -267,7 +471,6 @@ function setupRealtime(userId: string) {
             status: isViewing ? 'seen' : 'delivered',
           });
         }
-        persistChats();
       } else if (packet.type === 'ack') {
         const peerId = packet.fromId;
         const list = chatsMap.value[peerId];
@@ -299,28 +502,31 @@ function setupRealtime(userId: string) {
       handleIncomingRTCSignal(signal);
     },
   });
-
   realtime.connect(userId, settings.value.relayMode, settings.value.customServerUrl, isAdminVaultRoute.value);
 }
 
-function handleAuthenticated(profile: UserProfile, isNew: boolean, recordAudit = true) {
+async function handleAuthenticated(profile: UserProfile, isNew: boolean, recordAudit = true) {
   currentUser.value = profile;
-  directory.value = { ...directory.value, [profile.id]: profile };
+  mergeProfileIntoDirectory(profile);
   localStorage.setItem(SESSION_KEY, profile.id);
-  localStorage.setItem(`ck_profile_${profile.id}`, JSON.stringify(profile));
-  loadAccountData(profile.id);
+  await saveProfilePersistent(profile);
+  await loadAccountData(profile.id);
   setupRealtime(profile.id);
   realtime.publishUserProfile(profile);
   if (recordAudit) {
     recordClientTelemetry(isNew ? 'register' : 'login', profile.id, profile.displayName);
   }
   activeTab.value = 'chats';
+  // On desktop, open Public Room immediately so the user lands directly on the live feed
+  if (window.innerWidth >= 768 && !activePeerId.value) {
+    activePeerId.value = PUBLIC_ROOM_ID;
+  }
 }
 
 function handleUpdateProfile(updated: UserProfile) {
   currentUser.value = updated;
   directory.value = { ...directory.value, [updated.id]: updated };
-  localStorage.setItem(`ck_profile_${updated.id}`, JSON.stringify(updated));
+  saveProfilePersistent(updated);
   realtime.publishUserProfile(updated);
 }
 
@@ -354,34 +560,65 @@ async function handleInstallApp() {
 
 const conversations = computed<ConversationSummary[]>(() => {
   if (!currentUser.value) return [];
-  const entries = Object.keys(chatsMap.value).map((peerId) => {
-    const isSaved = peerId === currentUser.value!.id;
-    const peerProfile = directory.value[peerId];
-    const msgs = chatsMap.value[peerId] || [];
-    const lastMessage = msgs[msgs.length - 1];
-    return {
-      peerId,
-      peerName: isSaved ? t.value.savedMessages : peerProfile?.displayName || `@${peerId}`,
-      peerAvatar: isSaved ? '' : peerProfile?.avatarDataUrl || '',
-      lastMessage,
-      unreadCount: unreadMap.value[peerId] || 0,
-      isSaved,
-    };
-  });
 
-  return entries.sort((a, b) => {
-    const aTime = a.lastMessage?.timestamp || 0;
-    const bTime = b.lastMessage?.timestamp || 0;
-    if (aTime !== bTime) return bTime - aTime;
-    return a.isSaved ? -1 : b.isSaved ? 1 : 0;
-  });
+  const publicSummary: ConversationSummary = {
+    peerId: PUBLIC_ROOM_ID,
+    peerName: t.value.publicRoomTitle,
+    peerAvatar: '',
+    lastMessage: publicMessages.value[publicMessages.value.length - 1],
+    unreadCount: publicUnread.value,
+    isSaved: false,
+    isPublic: true,
+  };
+
+  const privateEntries = Object.keys(chatsMap.value)
+    .filter((pid) => pid !== PUBLIC_ROOM_ID)
+    .map((peerId) => {
+      const isSaved = peerId === currentUser.value!.id;
+      const peerProfile = directory.value[peerId];
+      const msgs = chatsMap.value[peerId] || [];
+      const lastMessage = msgs[msgs.length - 1];
+      return {
+        peerId,
+        peerName: isSaved ? t.value.savedMessages : peerProfile?.displayName || `@${peerId}`,
+        peerAvatar: isSaved ? '' : peerProfile?.avatarDataUrl || '',
+        lastMessage,
+        unreadCount: unreadMap.value[peerId] || 0,
+        isSaved,
+        isPublic: false,
+      };
+    })
+    .sort((a, b) => {
+      const aTime = a.lastMessage?.timestamp || 0;
+      const bTime = b.lastMessage?.timestamp || 0;
+      if (aTime !== bTime) return bTime - aTime;
+      return a.isSaved ? -1 : b.isSaved ? 1 : 0;
+    });
+
+  return [publicSummary, ...privateEntries];
 });
 
-const totalUnread = computed(() =>
-  Object.values(unreadMap.value).reduce((acc, n) => acc + n, 0)
+const activeMessages = computed<ChatMessage[]>(() => {
+  if (!activePeerId.value) return [];
+  if (activePeerId.value === PUBLIC_ROOM_ID) return publicMessages.value;
+  return chatsMap.value[activePeerId.value] || [];
+});
+
+const totalUnread = computed(
+  () => publicUnread.value + Object.values(unreadMap.value).reduce((acc, n) => acc + n, 0)
 );
 
+function openPublicRoom() {
+  activeTab.value = 'chats';
+  activePeerId.value = PUBLIC_ROOM_ID;
+  publicUnread.value = 0;
+}
+
 function openChatWithPeer(peerId: string) {
+  if (peerId === PUBLIC_ROOM_ID) {
+    openPublicRoom();
+    return;
+  }
   ensurePeerConversation(peerId);
   activePeerId.value = peerId;
   activeTab.value = 'chats';
@@ -411,12 +648,16 @@ function sendChatMessage(
 ) {
   if (!currentUser.value || !activePeerId.value) return;
   const peerId = activePeerId.value;
+  const isPublic = peerId === PUBLIC_ROOM_ID;
   const isSelf = peerId === currentUser.value.id;
 
   const msg: ChatMessage = {
     id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     fromId: currentUser.value.id,
     toId: peerId,
+    senderName: currentUser.value.displayName,
+    senderAvatar: currentUser.value.avatarDataUrl,
+    isPublic,
     kind,
     text,
     mediaDataUrl: extra?.mediaDataUrl,
@@ -424,8 +665,16 @@ function sendChatMessage(
     replyToId: extra?.replyTo?.id,
     replyPreview: extra?.replyTo ? extra.replyTo.text || t.value.voiceNote : undefined,
     timestamp: Date.now(),
-    status: isSelf ? 'seen' : 'sent',
+    status: isSelf || isPublic ? 'seen' : 'sent',
   };
+
+  playUiTone('send', settings.value.soundEnabled);
+
+  if (isPublic) {
+    upsertPublicMessage(msg, false);
+    realtime.publishPublicMessage(msg);
+    return;
+  }
 
   ensurePeerConversation(peerId);
   chatsMap.value = {
@@ -433,9 +682,13 @@ function sendChatMessage(
     [peerId]: [...(chatsMap.value[peerId] || []), msg],
   };
   persistChats();
-  playUiTone('send', settings.value.soundEnabled);
+
+  // Retained persistent cloud backup for sender
+  realtime.publishHistoryMessage(currentUser.value.id, msg);
 
   if (!isSelf) {
+    // Instant delivery + retained persistent cloud backup for recipient
+    realtime.publishHistoryMessage(peerId, msg);
     realtime.sendInboxPacket(peerId, {
       type: 'message',
       message: msg,
@@ -444,9 +697,40 @@ function sendChatMessage(
   }
 }
 
+function handleTypingEmit(isTyping: boolean) {
+  if (!currentUser.value || !activePeerId.value) return;
+  if (activePeerId.value === PUBLIC_ROOM_ID) {
+    realtime.publishPublicTyping(currentUser.value.id, currentUser.value.displayName, isTyping);
+    return;
+  }
+  if (activePeerId.value !== currentUser.value.id) {
+    realtime.sendInboxPacket(activePeerId.value, {
+      type: 'typing',
+      fromId: currentUser.value.id,
+      toId: activePeerId.value,
+      isTyping,
+    });
+  }
+}
+
 function handleReaction(messageId: string, emoji: string) {
   if (!currentUser.value || !activePeerId.value) return;
   const peerId = activePeerId.value;
+
+  if (peerId === PUBLIC_ROOM_ID) {
+    const idx = publicMessages.value.findIndex((m) => m.id === messageId);
+    if (idx < 0) return;
+    const next = [...publicMessages.value];
+    next[idx] = {
+      ...next[idx],
+      reactions: { ...(next[idx].reactions || {}), [currentUser.value.id]: emoji },
+    };
+    publicMessages.value = next;
+    persistPublic();
+    realtime.publishPublicReaction(messageId, currentUser.value.id, emoji);
+    return;
+  }
+
   const list = chatsMap.value[peerId] || [];
   chatsMap.value = {
     ...chatsMap.value,
@@ -457,7 +741,10 @@ function handleReaction(messageId: string, emoji: string) {
     ),
   };
   persistChats();
+  realtime.publishHistoryReaction(currentUser.value.id, messageId, currentUser.value.id, emoji);
+
   if (peerId !== currentUser.value.id) {
+    realtime.publishHistoryReaction(peerId, messageId, currentUser.value.id, emoji);
     realtime.sendInboxPacket(peerId, {
       type: 'reaction',
       messageId,
@@ -469,13 +756,20 @@ function handleReaction(messageId: string, emoji: string) {
 }
 
 function handleDeleteMessage(messageId: string) {
-  if (!activePeerId.value) return;
+  if (!activePeerId.value || !currentUser.value) return;
   const peerId = activePeerId.value;
+  if (peerId === PUBLIC_ROOM_ID) {
+    publicMessages.value = publicMessages.value.filter((m) => m.id !== messageId);
+    persistPublic();
+    realtime.deletePublicMessage(messageId);
+    return;
+  }
   chatsMap.value = {
     ...chatsMap.value,
     [peerId]: (chatsMap.value[peerId] || []).filter((m) => m.id !== messageId),
   };
   persistChats();
+  realtime.deleteHistoryMessage(currentUser.value.id, messageId);
 }
 
 function wireVoiceEngine(targetPeerId: string, callId: string) {
@@ -513,10 +807,9 @@ function wireVoiceEngine(targetPeerId: string, callId: string) {
 }
 
 async function startVoiceCall(peerId: string) {
-  if (!currentUser.value || peerId === currentUser.value.id) return;
+  if (!currentUser.value || peerId === currentUser.value.id || peerId === PUBLIC_ROOM_ID) return;
   const peer = directory.value[peerId];
   const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-
   callState.value = {
     callId,
     peerId,
@@ -531,10 +824,8 @@ async function startVoiceCall(peerId: string) {
     errorMsg: '',
     spectrum: Array(12).fill(18),
   };
-
   wireVoiceEngine(peerId, callId);
   voiceEngine.startTone('dialing', settings.value.soundEnabled);
-
   try {
     const offer = await voiceEngine.createOffer();
     realtime.sendRTCSignal(peerId, {
@@ -572,7 +863,6 @@ async function handleIncomingRTCSignal(signal: RTCSignalPacket) {
       });
       return;
     }
-
     pendingIncomingOffer = signal;
     const peer = directory.value[signal.fromId];
     callState.value = {
@@ -595,9 +885,7 @@ async function handleIncomingRTCSignal(signal: RTCSignalPacket) {
     }
     return;
   }
-
   if (signal.callId !== callState.value.callId) return;
-
   if (signal.kind === 'answer' || signal.kind === 'ice') {
     await voiceEngine.handleSignal(signal);
     if (signal.kind === 'answer') {
@@ -612,7 +900,9 @@ async function handleIncomingRTCSignal(signal: RTCSignalPacket) {
       }
     }
   } else if (signal.kind === 'hangup' || signal.kind === 'reject') {
-    finishActiveCall(signal.kind === 'reject' ? 'declined' : callState.value.phase === 'connected' ? 'answered' : 'missed');
+    finishActiveCall(
+      signal.kind === 'reject' ? 'declined' : callState.value.phase === 'connected' ? 'answered' : 'missed'
+    );
   }
 }
 
@@ -623,7 +913,6 @@ async function acceptIncomingCall() {
   pendingIncomingOffer = null;
   voiceEngine.stopTone();
   wireVoiceEngine(offerSig.fromId, offerSig.callId);
-
   try {
     const answer = await voiceEngine.acceptOffer(remoteSdp);
     callState.value.phase = 'connected';
@@ -631,7 +920,6 @@ async function acceptIncomingCall() {
     callDurationTimer = window.setInterval(() => {
       if (callState.value.phase === 'connected') callState.value.durationSec++;
     }, 1000);
-
     realtime.sendRTCSignal(offerSig.fromId, {
       kind: 'answer',
       callId: offerSig.callId,
@@ -641,8 +929,7 @@ async function acceptIncomingCall() {
       timestamp: Date.now(),
     });
   } catch (err) {
-    callState.value.errorMsg =
-      err instanceof Error ? err.message : 'Microphone permission required.';
+    callState.value.errorMsg = err instanceof Error ? err.message : 'Microphone permission required.';
   }
 }
 
@@ -693,7 +980,7 @@ function finishActiveCall(outcome: CallRecord['outcome']) {
         timestamp: Date.now(),
       },
       ...callsLog.value,
-    ].slice(0, 60);
+    ].slice(0, 100);
     persistCalls();
   }
   voiceEngine.cleanup();
@@ -716,12 +1003,25 @@ onMounted(async () => {
   window.addEventListener('hashchange', checkSecretRoute);
   await checkSecretRoute();
 
+  // Hydrate persistent profiles, public messages, and audit entries from IndexedDB
+  const [persistedProfiles, persistedPublic, persistedAudit] = await Promise.all([
+    loadAllProfilesPersistent(),
+    loadPublicMessagesPersistent(),
+    loadAuditPersistent(),
+  ]);
+  directory.value = { ...persistedProfiles, ...directory.value };
+  if (persistedPublic.length > 0) publicMessages.value = persistedPublic;
+  if (persistedAudit.length > 0) {
+    const byId = new Map<string, AuditEntry>();
+    for (const e of [...persistedAudit, ...auditEntries.value]) byId.set(e.eventId, e);
+    auditEntries.value = Array.from(byId.values()).sort((a, b) => b.timestamp - a.timestamp);
+  }
+
   const savedId = localStorage.getItem(SESSION_KEY);
   if (savedId) {
-    const rawProfile = localStorage.getItem(`ck_profile_${savedId}`);
-    if (rawProfile) {
-      const profile = JSON.parse(rawProfile) as UserProfile;
-      handleAuthenticated(profile, false, false);
+    const profile = directory.value[savedId];
+    if (profile) {
+      await handleAuthenticated(profile, false, false);
       if (!isAdminVaultRoute.value && !sessionStorage.getItem('ck_visit_logged')) {
         sessionStorage.setItem('ck_visit_logged', '1');
         recordClientTelemetry('visit', profile.id, profile.displayName);
@@ -762,7 +1062,11 @@ onUnmounted(() => {
       v-if="!isNetworkOnline"
       class="bg-amber-500 text-slate-950 text-xs font-bold text-center py-1 px-3"
     >
-      {{ settings.lang === 'fa' ? 'حالت آفلاین — پیام‌ها پس از اتصال دوباره ارسال می‌شوند' : 'Offline Mode — Messages queued until reconnected' }}
+      {{
+        settings.lang === 'fa'
+          ? 'حالت آفلاین — پیام‌ها در حافظه دائمی ذخیره و پس از اتصال ارسال می‌شوند'
+          : 'Offline Mode — Saved locally & queued until reconnected'
+      }}
     </div>
 
     <!-- Auth View -->
@@ -771,9 +1075,11 @@ onUnmounted(() => {
       :lang="settings.lang"
       :theme="settings.theme"
       :connection-state="connectionState"
+      :directory-synced="directorySynced"
       :directory="directory"
       :can-install="!!canPromptInstall"
       :is-installed="isInstalled"
+      :wait-for-sync="() => realtime.waitForInitialSync(2000)"
       @authenticated="(p, isNew) => handleAuthenticated(p, isNew, true)"
       @toggle-lang="settings.lang = settings.lang === 'fa' ? 'en' : 'fa'"
       @toggle-theme="settings.theme = settings.theme === 'dark' ? 'light' : 'dark'"
@@ -796,7 +1102,6 @@ onUnmounted(() => {
           </div>
           <span class="text-base font-extrabold truncate">{{ t.brand }}</span>
         </div>
-
         <div class="flex items-center gap-2 shrink-0">
           <button
             v-if="!isInstalled"
@@ -805,7 +1110,7 @@ onUnmounted(() => {
             class="min-h-[36px] px-2.5 rounded-xl accent-soft-bg accent-text text-[11px] font-bold flex items-center gap-1"
           >
             <Smartphone class="w-3.5 h-3.5" />
-            <span>{{ settings.lang === 'fa' ? 'نصب' : 'Install' }}</span>
+            <span>{{ settings.lang === 'fa' ? 'نصب وب‌اپ' : 'Install' }}</span>
           </button>
           <button type="button" @click="activeTab = 'settings'" class="rounded-full">
             <AvatarBadge
@@ -819,6 +1124,32 @@ onUnmounted(() => {
         </div>
       </header>
 
+      <!-- Mobile Web App Install Banner (dismissible per session) -->
+      <div
+        v-if="!isInstalled && !dismissInstallBanner && !(activeTab === 'chats' && activePeerId)"
+        class="md:hidden shrink-0 px-3 py-2 bg-amber-500/10 border-b border-amber-500/20 flex items-center justify-between gap-2"
+      >
+        <button
+          type="button"
+          @click="handleInstallApp"
+          class="flex items-center gap-2 min-w-0 flex-1 text-start"
+        >
+          <Smartphone class="w-4 h-4 accent-text shrink-0" />
+          <div class="min-w-0">
+            <p class="text-[11px] font-extrabold truncate">{{ t.installBannerTitle }}</p>
+            <p class="text-[10px] text-slate-500 dark:text-slate-400 truncate">{{ t.installBannerSub }}</p>
+          </div>
+        </button>
+        <button
+          type="button"
+          @click="dismissInstallBanner = true"
+          class="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-white shrink-0"
+          aria-label="Close"
+        >
+          <X class="w-3.5 h-3.5" />
+        </button>
+      </div>
+
       <!-- Desktop Split Pane + Mobile Body -->
       <div class="flex-1 flex min-h-0 overflow-hidden">
         <!-- Desktop Navigation Rail -->
@@ -827,13 +1158,28 @@ onUnmounted(() => {
             <div class="w-11 h-11 rounded-2xl accent-bg flex items-center justify-center shadow-lg shadow-amber-500/15">
               <Crown class="w-6 h-6" />
             </div>
-
             <nav class="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                @click="openPublicRoom"
+                class="relative w-12 h-12 rounded-2xl flex items-center justify-center transition"
+                :class="activeTab === 'chats' && activePeerId === PUBLIC_ROOM_ID ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
+                :aria-label="t.tabPublic"
+                :title="t.publicRoomTitle"
+              >
+                <Globe class="w-5 h-5" />
+                <span
+                  v-if="publicUnread > 0"
+                  class="absolute top-1.5 end-1.5 min-w-[18px] h-[18px] px-1 rounded-full accent-bg text-[10px] font-bold flex items-center justify-center"
+                >
+                  {{ publicUnread }}
+                </span>
+              </button>
               <button
                 type="button"
                 @click="activeTab = 'chats'"
                 class="relative w-12 h-12 rounded-2xl flex items-center justify-center transition"
-                :class="activeTab === 'chats' ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
+                :class="activeTab === 'chats' && activePeerId !== PUBLIC_ROOM_ID ? 'accent-soft-bg accent-text' : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'"
                 :aria-label="t.tabChats"
               >
                 <MessageCircle class="w-5 h-5" />
@@ -844,7 +1190,6 @@ onUnmounted(() => {
                   {{ totalUnread }}
                 </span>
               </button>
-
               <button
                 type="button"
                 @click="activeTab = 'calls'"
@@ -854,7 +1199,6 @@ onUnmounted(() => {
               >
                 <Phone class="w-5 h-5" />
               </button>
-
               <button
                 type="button"
                 @click="activeTab = 'people'"
@@ -864,7 +1208,6 @@ onUnmounted(() => {
               >
                 <Users class="w-5 h-5" />
               </button>
-
               <button
                 type="button"
                 @click="activeTab = 'settings'"
@@ -876,7 +1219,6 @@ onUnmounted(() => {
               </button>
             </nav>
           </div>
-
           <div class="flex flex-col items-center gap-3">
             <button
               v-if="!isInstalled"
@@ -915,7 +1257,6 @@ onUnmounted(() => {
               <span>{{ connectionState === 'connected' ? t.online : '...' }}</span>
             </span>
           </div>
-
           <ChatListPane
             :lang="settings.lang"
             :current-user="currentUser"
@@ -924,6 +1265,7 @@ onUnmounted(() => {
             :presence-map="presenceMap"
             :typing-map="typingMap"
             :directory="directory"
+            :public-typing-label="publicTypingLabel"
             @select-peer="openChatWithPeer"
             @open-direct-id="openChatWithPeer"
           />
@@ -943,24 +1285,37 @@ onUnmounted(() => {
               :peer-profile="directory[activePeerId]"
               :presence="presenceMap[activePeerId]"
               :is-typing="!!typingMap[activePeerId]"
-              :messages="chatsMap[activePeerId] || []"
+              :messages="activeMessages"
+              :directory="directory"
+              :online-count="onlineCount"
+              :member-count="memberCount"
+              :public-typing-label="publicTypingLabel"
               @back="activePeerId = null"
               @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
               @send-image="(url, caption) => sendChatMessage('image', caption, { mediaDataUrl: url })"
-              @start-call="startVoiceCall(activePeerId)"
-              @typing="(flag) => activePeerId !== currentUser?.id && realtime.sendInboxPacket(activePeerId!, { type: 'typing', fromId: currentUser!.id, toId: activePeerId!, isTyping: flag })"
+              @start-call="activePeerId && startVoiceCall(activePeerId)"
+              @open-peer="openChatWithPeer"
+              @typing="handleTypingEmit"
               @react="handleReaction"
               @delete-msg="handleDeleteMessage"
             />
-            <div v-else class="flex-1 flex flex-col items-center justify-center p-8 text-center ck-royal-glow">
-              <div class="w-16 h-16 rounded-3xl accent-soft-bg accent-text flex items-center justify-center mb-4 ring-1 ring-amber-400/25">
+            <div v-else class="flex-1 flex flex-col items-center justify-center p-8 text-center">
+              <div class="w-16 h-16 rounded-2xl accent-soft-bg accent-text flex items-center justify-center mb-4">
                 <Crown class="w-8 h-8" />
               </div>
               <h2 class="text-xl font-extrabold">{{ t.brand }}</h2>
               <p class="text-sm text-slate-500 dark:text-slate-400 mt-1.5 max-w-sm">
                 {{ t.emptyChatsHint }}
               </p>
+              <button
+                type="button"
+                @click="openPublicRoom"
+                class="mt-5 px-5 py-2.5 rounded-xl accent-bg text-xs font-bold flex items-center gap-2 hover:opacity-90"
+              >
+                <Globe class="w-4 h-4" />
+                <span>{{ t.publicRoomTitle }}</span>
+              </button>
             </div>
           </template>
 
@@ -996,28 +1351,42 @@ onUnmounted(() => {
         </main>
       </div>
 
-      <!-- Mobile Fixed Bottom Navigation Bar (56px, hidden only inside active chat conversation) -->
+      <!-- Mobile Fixed Bottom Navigation Bar (5 tabs incl. 1-tap Public Room) -->
       <nav
         v-if="!(activeTab === 'chats' && activePeerId)"
-        class="md:hidden shrink-0 h-14 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-xl border-t border-slate-200 dark:border-white/[0.08] grid grid-cols-4 items-center pb-safe"
+        class="md:hidden shrink-0 h-14 bg-white/95 dark:bg-[#111827]/95 backdrop-blur-xl border-t border-slate-200 dark:border-white/[0.08] grid grid-cols-5 items-center pb-safe"
         aria-label="Mobile bottom navigation"
       >
         <button
           type="button"
+          @click="openPublicRoom"
+          class="relative h-full flex flex-col items-center justify-center gap-0.5"
+          :class="activeTab === 'chats' && activePeerId === PUBLIC_ROOM_ID ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
+        >
+          <Globe class="w-5 h-5" />
+          <span class="text-[10px] font-bold">{{ t.tabPublic }}</span>
+          <span
+            v-if="publicUnread > 0"
+            class="absolute top-1.5 end-3 min-w-[16px] h-4 px-1 rounded-full accent-bg text-[9px] font-bold flex items-center justify-center"
+          >
+            {{ publicUnread }}
+          </span>
+        </button>
+        <button
+          type="button"
           @click="activeTab = 'chats'; activePeerId = null"
           class="relative h-full flex flex-col items-center justify-center gap-0.5"
-          :class="activeTab === 'chats' ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
+          :class="activeTab === 'chats' && activePeerId !== PUBLIC_ROOM_ID ? 'accent-text' : 'text-slate-500 dark:text-slate-400'"
         >
           <MessageCircle class="w-5 h-5" />
           <span class="text-[10px] font-bold">{{ t.tabChats }}</span>
           <span
             v-if="totalUnread > 0"
-            class="absolute top-1.5 end-6 min-w-[16px] h-4 px-1 rounded-full accent-bg text-[9px] font-bold flex items-center justify-center"
+            class="absolute top-1.5 end-3 min-w-[16px] h-4 px-1 rounded-full accent-bg text-[9px] font-bold flex items-center justify-center"
           >
             {{ totalUnread }}
           </span>
         </button>
-
         <button
           type="button"
           @click="activeTab = 'calls'"
@@ -1027,7 +1396,6 @@ onUnmounted(() => {
           <Phone class="w-5 h-5" />
           <span class="text-[10px] font-bold">{{ t.tabCalls }}</span>
         </button>
-
         <button
           type="button"
           @click="activeTab = 'people'"
@@ -1037,7 +1405,6 @@ onUnmounted(() => {
           <Users class="w-5 h-5" />
           <span class="text-[10px] font-bold">{{ t.tabPeople }}</span>
         </button>
-
         <button
           type="button"
           @click="activeTab = 'settings'"

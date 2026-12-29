@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Search, Plus, MessageSquarePlus } from 'lucide-vue-next';
+import { Search, Plus, MessageSquarePlus, Globe } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import { formatClockTime, normalizeUserId } from '../services/crypto';
 import { COPY } from '../services/i18n';
-import type { AppLang, ChatMessage, PresenceInfo, UserProfile } from '../types/chat';
+import { PUBLIC_ROOM_ID, type AppLang, type ChatMessage, type PresenceInfo, type UserProfile } from '../types/chat';
 
 export interface ConversationSummary {
   peerId: string;
@@ -13,6 +13,7 @@ export interface ConversationSummary {
   lastMessage?: ChatMessage;
   unreadCount: number;
   isSaved: boolean;
+  isPublic?: boolean;
 }
 
 const props = defineProps<{
@@ -23,6 +24,7 @@ const props = defineProps<{
   presenceMap: Record<string, PresenceInfo>;
   typingMap: Record<string, boolean>;
   directory: Record<string, UserProfile>;
+  publicTypingLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -50,6 +52,7 @@ const matchingDirectoryUsers = computed(() => {
   return Object.values(props.directory).filter(
     (u) =>
       u.id !== props.currentUser.id &&
+      u.id !== PUBLIC_ROOM_ID &&
       !existing.has(u.id) &&
       (u.id.includes(q) || u.displayName.toLowerCase().includes(searchQuery.value.trim().toLowerCase()))
   );
@@ -64,11 +67,17 @@ function handleDirectAdd() {
 }
 
 function getPreview(conv: ConversationSummary): string {
+  if (conv.isPublic && props.publicTypingLabel) return props.publicTypingLabel;
   if (props.typingMap[conv.peerId]) return t.value.typing;
-  if (!conv.lastMessage) return conv.isSaved ? t.value.savedSub : `@${conv.peerId}`;
-  if (conv.lastMessage.kind === 'voice') return `🎤 ${t.value.voiceNote}`;
-  if (conv.lastMessage.kind === 'image') return `📷 ${t.value.photoNote}`;
-  return conv.lastMessage.text;
+  if (!conv.lastMessage) {
+    if (conv.isPublic) return t.value.publicRoomSub;
+    return conv.isSaved ? t.value.savedSub : `@${conv.peerId}`;
+  }
+  const prefix =
+    conv.isPublic && conv.lastMessage.senderName ? `${conv.lastMessage.senderName}: ` : '';
+  if (conv.lastMessage.kind === 'voice') return `${prefix}🎤 ${t.value.voiceNote}`;
+  if (conv.lastMessage.kind === 'image') return `${prefix}📷 ${t.value.photoNote}`;
+  return `${prefix}${conv.lastMessage.text}`;
 }
 </script>
 
@@ -114,7 +123,7 @@ function getPreview(conv: ConversationSummary): string {
       </form>
     </div>
 
-    <!-- Conversations List -->
+    <!-- Conversation Rows -->
     <div class="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60">
       <button
         v-for="conv in filteredConversations"
@@ -128,17 +137,31 @@ function getPreview(conv: ConversationSummary): string {
             : 'hover:bg-slate-100/70 dark:hover:bg-white/[0.03]'
         "
       >
+        <div
+          v-if="conv.isPublic"
+          class="w-11 h-11 rounded-full shrink-0 accent-bg flex items-center justify-center shadow-sm ring-1 ring-black/10 dark:ring-white/15"
+        >
+          <Globe class="w-5 h-5" />
+        </div>
         <AvatarBadge
+          v-else
           :name="conv.peerName"
           :avatar="conv.peerAvatar"
           :is-saved="conv.isSaved"
           :show-presence="!conv.isSaved"
           :online="!!presenceMap[conv.peerId]?.online"
         />
-
         <div class="flex-1 min-w-0">
           <div class="flex items-center justify-between gap-2">
-            <p class="text-sm font-bold truncate">{{ conv.peerName }}</p>
+            <p class="text-sm font-bold truncate flex items-center gap-1.5">
+              <span class="truncate">{{ conv.peerName }}</span>
+              <span
+                v-if="conv.isPublic"
+                class="text-[10px] font-bold px-1.5 py-0.5 rounded-md accent-soft-bg accent-text shrink-0"
+              >
+                {{ lang === 'fa' ? 'عمومی' : 'Global' }}
+              </span>
+            </p>
             <span v-if="conv.lastMessage" class="text-[11px] text-slate-400 font-mono-num shrink-0">
               {{ formatClockTime(conv.lastMessage.timestamp, lang) }}
             </span>
@@ -146,7 +169,11 @@ function getPreview(conv: ConversationSummary): string {
           <div class="flex items-center justify-between gap-2 mt-0.5">
             <p
               class="text-xs truncate"
-              :class="typingMap[conv.peerId] ? 'accent-text font-semibold' : 'text-slate-500 dark:text-slate-400'"
+              :class="
+                typingMap[conv.peerId] || (conv.isPublic && publicTypingLabel)
+                  ? 'accent-text font-semibold'
+                  : 'text-slate-500 dark:text-slate-400'
+              "
             >
               {{ getPreview(conv) }}
             </p>

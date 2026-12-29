@@ -5,6 +5,8 @@ export type MainTab = 'chats' | 'calls' | 'people' | 'settings';
 export type RelayMode = 'cloud' | 'nextjs';
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 
+export const PUBLIC_ROOM_ID = '__public__';
+
 export interface UserProfile {
   id: string;
   displayName: string;
@@ -28,6 +30,9 @@ export interface ChatMessage {
   id: string;
   fromId: string;
   toId: string;
+  senderName?: string;
+  senderAvatar?: string;
+  isPublic?: boolean;
   kind: MessageKind;
   text: string;
   mediaDataUrl?: string;

@@ -1,0 +1,240 @@
+import type { AuditEntry, CallRecord, ChatMessage, UserProfile } from '../types/chat';
+
+const DB_NAME = 'chatking_persistent_v1';
+const DB_VERSION = 1;
+
+const STORE_KV = 'kv';
+const STORE_PROFILES = 'profiles';
+
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
+function openDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_KV)) {
+          db.createObjectStore(STORE_KV);
+        }
+        if (!db.objectStoreNames.contains(STORE_PROFILES)) {
+          db.createObjectStore(STORE_PROFILES, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return dbPromise;
+}
+
+async function kvGet<T>(key: string): Promise<T | null> {
+  const db = await openDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_KV, 'readonly');
+      const req = tx.objectStore(STORE_KV).get(key);
+      req.onsuccess = () => resolve((req.result as T) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function kvSet<T>(key: string, value: T): Promise<void> {
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      tx.objectStore(STORE_KV).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function saveProfilePersistent(profile: UserProfile): Promise<void> {
+  try {
+    localStorage.setItem(`ck_profile_${profile.id}`, JSON.stringify(profile));
+  } catch {
+    // ignore localStorage quota
+  }
+  const db = await openDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROFILES, 'readwrite');
+      tx.objectStore(STORE_PROFILES).put(JSON.parse(JSON.stringify(profile)));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function loadAllProfilesPersistent(): Promise<Record<string, UserProfile>> {
+  const result: Record<string, UserProfile> = {};
+
+  // 1. Load legacy localStorage cached profiles first
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('ck_profile_')) {
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw) as UserProfile;
+          if (parsed && parsed.id) result[parsed.id] = parsed;
+        }
+      }
+    }
+  } catch {
+    // ignore malformed entries
+  }
+
+  // 2. Overlay IndexedDB persistent profiles
+  const db = await openDb();
+  if (db) {
+    const idbProfiles = await new Promise<UserProfile[]>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_PROFILES, 'readonly');
+        const req = tx.objectStore(STORE_PROFILES).getAll();
+        req.onsuccess = () => resolve((req.result as UserProfile[]) || []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+    for (const p of idbProfiles) {
+      if (!p || !p.id) continue;
+      const prev = result[p.id];
+      if (!prev || p.updatedAt >= prev.updatedAt) {
+        result[p.id] = p;
+      }
+    }
+  }
+
+  return result;
+}
+
+export async function loadChatsPersistent(userId: string): Promise<Record<string, ChatMessage[]>> {
+  const idbData = await kvGet<Record<string, ChatMessage[]>>(`chats_${userId}`);
+  if (idbData && typeof idbData === 'object') return idbData;
+
+  try {
+    const raw = localStorage.getItem(`ck_acc_${userId}_chats`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, ChatMessage[]>;
+      await kvSet(`chats_${userId}`, parsed);
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+export async function saveChatsPersistent(userId: string, chats: Record<string, ChatMessage[]>): Promise<void> {
+  const plain = JSON.parse(JSON.stringify(chats));
+  await kvSet(`chats_${userId}`, plain);
+  try {
+    // Mirror lightweight fallback to localStorage only if it fits
+    const json = JSON.stringify(plain);
+    if (json.length < 1_800_000) {
+      localStorage.setItem(`ck_acc_${userId}_chats`, json);
+    }
+  } catch {
+    // IndexedDB holds the full history permanently
+  }
+}
+
+export async function loadPublicMessagesPersistent(): Promise<ChatMessage[]> {
+  const data = await kvGet<ChatMessage[]>('public_room_messages_v1');
+  return Array.isArray(data) ? data : [];
+}
+
+export async function savePublicMessagesPersistent(messages: ChatMessage[]): Promise<void> {
+  await kvSet('public_room_messages_v1', JSON.parse(JSON.stringify(messages)));
+}
+
+export async function loadUnreadPersistent(userId: string): Promise<Record<string, number>> {
+  const data = await kvGet<Record<string, number>>(`unread_${userId}`);
+  if (data && typeof data === 'object') return data;
+  try {
+    const raw = localStorage.getItem(`ck_acc_${userId}_unread`);
+    if (raw) return JSON.parse(raw) as Record<string, number>;
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+export async function saveUnreadPersistent(userId: string, unread: Record<string, number>): Promise<void> {
+  const plain = JSON.parse(JSON.stringify(unread));
+  await kvSet(`unread_${userId}`, plain);
+  try {
+    localStorage.setItem(`ck_acc_${userId}_unread`, JSON.stringify(plain));
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadCallsPersistent(userId: string): Promise<CallRecord[]> {
+  const data = await kvGet<CallRecord[]>(`calls_${userId}`);
+  if (Array.isArray(data)) return data;
+  try {
+    const raw = localStorage.getItem(`ck_acc_${userId}_calls`);
+    if (raw) return JSON.parse(raw) as CallRecord[];
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export async function saveCallsPersistent(userId: string, calls: CallRecord[]): Promise<void> {
+  const plain = JSON.parse(JSON.stringify(calls));
+  await kvSet(`calls_${userId}`, plain);
+  try {
+    localStorage.setItem(`ck_acc_${userId}_calls`, JSON.stringify(plain));
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadAuditPersistent(): Promise<AuditEntry[]> {
+  const data = await kvGet<AuditEntry[]>('audit_log_v1');
+  if (Array.isArray(data) && data.length > 0) return data;
+  try {
+    const raw = localStorage.getItem('ck_audit_log_v1');
+    if (raw) {
+      const parsed = JSON.parse(raw) as AuditEntry[];
+      if (Array.isArray(parsed)) {
+        await kvSet('audit_log_v1', parsed);
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export async function saveAuditPersistent(entries: AuditEntry[]): Promise<void> {
+  const plain = JSON.parse(JSON.stringify(entries.slice(0, 800)));
+  await kvSet('audit_log_v1', plain);
+  try {
+    localStorage.setItem('ck_audit_log_v1', JSON.stringify(plain.slice(0, 500)));
+  } catch {
+    // ignore
+  }
+}

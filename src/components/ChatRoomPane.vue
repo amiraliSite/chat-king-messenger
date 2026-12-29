@@ -13,12 +13,12 @@ import {
   Reply,
   X,
   Trash2,
-  SmilePlus,
+  Globe,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
 import { COPY } from '../services/i18n';
-import type { AppLang, ChatMessage, PresenceInfo, UserProfile } from '../types/chat';
+import { PUBLIC_ROOM_ID, type AppLang, type ChatMessage, type PresenceInfo, type UserProfile } from '../types/chat';
 
 const props = defineProps<{
   lang: AppLang;
@@ -28,6 +28,10 @@ const props = defineProps<{
   presence?: PresenceInfo;
   isTyping: boolean;
   messages: ChatMessage[];
+  directory?: Record<string, UserProfile>;
+  onlineCount?: number;
+  memberCount?: number;
+  publicTypingLabel?: string;
 }>();
 
 const emit = defineEmits<{
@@ -36,17 +40,20 @@ const emit = defineEmits<{
   (e: 'send-voice', dataUrl: string, durationSec: number): void;
   (e: 'send-image', dataUrl: string, caption: string): void;
   (e: 'start-call'): void;
+  (e: 'open-peer', peerId: string): void;
   (e: 'typing', isTyping: boolean): void;
   (e: 'react', messageId: string, emoji: string): void;
   (e: 'delete-msg', messageId: string): void;
 }>();
 
 const t = computed(() => COPY[props.lang]);
+const isPublic = computed(() => props.peerId === PUBLIC_ROOM_ID);
 const isSaved = computed(() => props.peerId === props.currentUser.id);
-const peerName = computed(() =>
-  isSaved.value ? t.value.savedMessages : props.peerProfile?.displayName || `@${props.peerId}`
-);
-const peerAvatar = computed(() => (isSaved.value ? '' : props.peerProfile?.avatarDataUrl || ''));
+const peerName = computed(() => {
+  if (isPublic.value) return t.value.publicRoomTitle;
+  return isSaved.value ? t.value.savedMessages : props.peerProfile?.displayName || `@${props.peerId}`;
+});
+const peerAvatar = computed(() => (isSaved.value || isPublic.value ? '' : props.peerProfile?.avatarDataUrl || ''));
 
 const draftText = ref('');
 const replyTarget = ref<ChatMessage | null>(null);
@@ -63,8 +70,18 @@ let recordChunks: Blob[] = [];
 let recordTimer: number | null = null;
 let typingDebounce: number | null = null;
 
+function getSenderName(msg: ChatMessage): string {
+  return props.directory?.[msg.fromId]?.displayName || msg.senderName || `@${msg.fromId}`;
+}
+
+function getSenderAvatar(msg: ChatMessage): string {
+  return props.directory?.[msg.fromId]?.avatarDataUrl || msg.senderAvatar || '';
+}
+
+watch(() => props.peerId, () => { replyTarget.value = null; activeMenuMsgId.value = null; });
+
 watch(
-  () => props.messages.length,
+  () => [props.peerId, props.messages.length],
   async () => {
     await nextTick();
     if (scrollArea.value) {
@@ -94,7 +111,8 @@ async function handleImagePick(event: Event) {
   const file = input.files?.[0];
   if (!file) return;
   try {
-    const compressed = await compressImageFile(file, 640, 0.72, false);
+    // Slightly tighter compression so images sync reliably across cloud retained topics
+    const compressed = await compressImageFile(file, 560, 0.68, false);
     emit('send-image', compressed, draftText.value.trim());
     draftText.value = '';
   } catch {
@@ -123,11 +141,9 @@ async function toggleRecording() {
         ? 'audio/mp4'
         : '';
     mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-
     mediaRecorder.ondataavailable = (ev) => {
       if (ev.data.size > 0) recordChunks.push(ev.data);
     };
-
     mediaRecorder.onstop = () => {
       const duration = Math.max(1, recordSec.value);
       if (recordTimer) {
@@ -136,7 +152,6 @@ async function toggleRecording() {
       }
       isRecording.value = false;
       stream.getTracks().forEach((tr) => tr.stop());
-
       const blob = new Blob(recordChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
       const reader = new FileReader();
       reader.onload = () => {
@@ -144,12 +159,11 @@ async function toggleRecording() {
       };
       reader.readAsDataURL(blob);
     };
-
     mediaRecorder.start();
     isRecording.value = true;
     recordTimer = window.setInterval(() => {
       recordSec.value++;
-      if (recordSec.value >= 45 && mediaRecorder?.state === 'recording') {
+      if (recordSec.value >= 30 && mediaRecorder?.state === 'recording') {
         mediaRecorder.stop();
       }
     }, 1000);
@@ -183,7 +197,14 @@ onUnmounted(() => {
           <ArrowLeft v-else class="w-5 h-5" />
         </button>
 
+        <div
+          v-if="isPublic"
+          class="w-9 h-9 rounded-full shrink-0 accent-bg flex items-center justify-center shadow-sm"
+        >
+          <Globe class="w-4 h-4" />
+        </div>
         <AvatarBadge
+          v-else
           :name="peerName"
           :avatar="peerAvatar"
           size="sm"
@@ -194,8 +215,17 @@ onUnmounted(() => {
 
         <div class="min-w-0">
           <p class="text-sm font-bold truncate">{{ peerName }}</p>
-          <p class="text-[11px] truncate" :class="isTyping ? 'accent-text font-semibold' : 'text-slate-500 dark:text-slate-400'">
-            <template v-if="isSaved">{{ t.savedSub }}</template>
+          <p
+            class="text-[11px] truncate"
+            :class="isTyping || (isPublic && publicTypingLabel) ? 'accent-text font-semibold' : 'text-slate-500 dark:text-slate-400'"
+          >
+            <template v-if="isPublic">
+              <span v-if="publicTypingLabel">{{ publicTypingLabel }}</span>
+              <span v-else>
+                {{ memberCount || 1 }} {{ t.publicMembersCount }} · {{ onlineCount || 1 }} {{ t.online }}
+              </span>
+            </template>
+            <template v-else-if="isSaved">{{ t.savedSub }}</template>
             <template v-else-if="isTyping">{{ t.typing }}</template>
             <template v-else>
               <span dir="ltr" class="font-latin">@{{ peerId }}</span>
@@ -207,7 +237,7 @@ onUnmounted(() => {
       </div>
 
       <button
-        v-if="!isSaved"
+        v-if="!isSaved && !isPublic"
         type="button"
         @click="emit('start-call')"
         class="min-h-[42px] px-3.5 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
@@ -215,18 +245,32 @@ onUnmounted(() => {
         <Phone class="w-4 h-4" />
         <span class="hidden sm:inline">{{ t.voiceCall }}</span>
       </button>
+      <span
+        v-else-if="isPublic"
+        class="text-[11px] font-bold px-2.5 py-1 rounded-xl accent-soft-bg accent-text shrink-0"
+      >
+        {{ lang === 'fa' ? 'تاریخچه دائمی' : 'Persistent' }}
+      </span>
     </header>
 
     <!-- Message Stream -->
     <div ref="scrollArea" class="flex-1 overflow-y-auto p-3 sm:p-5 space-y-3" @click="activeMenuMsgId = null">
       <div v-if="messages.length === 0" class="h-full flex flex-col items-center justify-center text-center px-6 py-12">
-        <AvatarBadge :name="peerName" :avatar="peerAvatar" size="xl" :is-saved="isSaved" />
+        <div
+          v-if="isPublic"
+          class="w-20 h-20 rounded-full accent-bg flex items-center justify-center shadow-lg"
+        >
+          <Globe class="w-9 h-9" />
+        </div>
+        <AvatarBadge v-else :name="peerName" :avatar="peerAvatar" size="xl" :is-saved="isSaved" />
         <p class="text-base font-bold mt-4">{{ peerName }}</p>
         <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-xs leading-relaxed">
           {{
-            isSaved
-              ? (lang === 'fa' ? 'اینجا می‌توانید پیام‌های مهم، عکس یا پیام صوتی آزمایشی خود را ذخیره کنید.' : 'Save notes, test voice recordings, and store media privately.')
-              : (lang === 'fa' ? 'اولین پیام یا تماس صوتی زنده را با این کاربر آغاز کنید.' : 'Start messaging or place a live WebRTC voice call.')
+            isPublic
+              ? t.publicRoomEmpty
+              : isSaved
+                ? (lang === 'fa' ? 'اینجا می‌توانید پیام‌های مهم، عکس یا پیام صوتی آزمایشی خود را ذخیره کنید.' : 'Save notes, test voice recordings, and store media privately.')
+                : (lang === 'fa' ? 'اولین پیام یا تماس صوتی زنده را با این کاربر آغاز کنید.' : 'Start messaging or place a live WebRTC voice call.')
           }}
         </p>
       </div>
@@ -237,6 +281,18 @@ onUnmounted(() => {
         class="flex flex-col"
         :class="msg.fromId === currentUser.id ? 'items-end' : 'items-start'"
       >
+        <!-- Public room incoming sender header -->
+        <button
+          v-if="isPublic && msg.fromId !== currentUser.id"
+          type="button"
+          @click.stop="emit('open-peer', msg.fromId)"
+          class="flex items-center gap-1.5 mb-1 px-1 text-start hover:opacity-80 transition"
+        >
+          <AvatarBadge :name="getSenderName(msg)" :avatar="getSenderAvatar(msg)" size="sm" />
+          <span class="text-[11px] font-bold text-slate-700 dark:text-slate-200">{{ getSenderName(msg) }}</span>
+          <span class="text-[10px] text-slate-400 font-latin" dir="ltr">@{{ msg.fromId }}</span>
+        </button>
+
         <div
           @click.stop="activeMenuMsgId = activeMenuMsgId === msg.id ? null : msg.id"
           class="relative max-w-[84%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-sm cursor-pointer transition"
@@ -320,6 +376,7 @@ onUnmounted(() => {
             <Reply class="w-4 h-4" />
           </button>
           <button
+            v-if="!isPublic || msg.fromId === currentUser.id"
             type="button"
             @click="emit('delete-msg', msg.id); activeMenuMsgId = null"
             class="w-8 h-8 rounded-lg hover:bg-rose-500/10 text-rose-500 flex items-center justify-center"
