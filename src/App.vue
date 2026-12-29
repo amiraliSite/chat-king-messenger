@@ -114,6 +114,7 @@ const presenceMap = computed<Record<string, PresenceInfo>>(() => {
 const typingMap = ref<Record<string, boolean>>({});
 const dmTypingTimers: Record<string, number> = {};
 const lastRetryByPeer: Record<string, number> = {};
+const EDIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour strict edit window
 
 function getRelationStatus(peerId: string): RelationStatus {
   if (!currentUser.value) return 'none';
@@ -595,9 +596,13 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
         : existing.status === 'delivered' || msg.status === 'delivered'
           ? 'delivered'
           : msg.status;
+    const keepExistingEdit =
+      existing.editedAt && (!msg.editedAt || existing.editedAt > msg.editedAt);
     const updated: ChatMessage = {
       ...existing,
       ...msg,
+      text: keepExistingEdit ? existing.text : msg.text,
+      editedAt: keepExistingEdit ? existing.editedAt : msg.editedAt,
       senderAvatar: msg.senderAvatar || existing.senderAvatar,
       reactions: Object.keys(nextReactions).length > 0 ? nextReactions : undefined,
       status: mergedStatus,
@@ -877,6 +882,34 @@ function setupRealtime(userId: string) {
           ),
         };
         persistChats();
+      } else if (packet.type === 'edit') {
+        if (packet.fromId !== currentUser.value.id && !canCommunicateWith(packet.fromId)) return;
+        const peerId = packet.fromId === currentUser.value.id ? packet.toId : packet.fromId;
+        const list = chatsMap.value[peerId];
+        if (!list) return;
+        const idx = list.findIndex((m) => m.id === packet.messageId);
+        if (idx < 0) return;
+        const target = list[idx];
+        // Enforce author match + 1-hour edit window (1m clock-skew grace)
+        if (target.fromId !== packet.fromId) return;
+        if (Date.now() - target.timestamp > EDIT_WINDOW_MS + 60_000) return;
+        if (target.editedAt && packet.editedAt < target.editedAt) return;
+        const nextList = [...list];
+        nextList[idx] = { ...target, text: packet.text, editedAt: packet.editedAt };
+        chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+        persistChats();
+      } else if (packet.type === 'delete') {
+        const peerId = packet.fromId === currentUser.value.id ? packet.toId : packet.fromId;
+        const list = chatsMap.value[peerId];
+        if (!list) return;
+        const target = list.find((m) => m.id === packet.messageId);
+        // Only allow remote delete for messages authored by the sender
+        if (!target || target.fromId !== packet.fromId) return;
+        chatsMap.value = {
+          ...chatsMap.value,
+          [peerId]: list.filter((m) => m.id !== packet.messageId),
+        };
+        persistChats();
       }
     },
     onRTCSignal(signal) {
@@ -1108,21 +1141,85 @@ function handleReaction(messageId: string, emoji: string) {
   }
 }
 
+function handleEditMessage(messageId: string, newText: string) {
+  if (!activePeerId.value || !currentUser.value) return;
+  const peerId = activePeerId.value;
+  const trimmed = newText.trim();
+  if (!trimmed) return;
+  const list = chatsMap.value[peerId] || [];
+  const idx = list.findIndex((m) => m.id === messageId);
+  if (idx < 0) return;
+  const target = list[idx];
+  if (target.fromId !== currentUser.value.id || target.kind !== 'text') return;
+  if (Date.now() - target.timestamp >= EDIT_WINDOW_MS) return;
+
+  const editedAt = Date.now();
+  const updated: ChatMessage = { ...target, text: trimmed, editedAt };
+  const nextList = [...list];
+  nextList[idx] = updated;
+  chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+  persistChats();
+
+  const wireMsg: ChatMessage = { ...updated, senderAvatar: undefined };
+  realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
+  if (peerId !== currentUser.value.id && canCommunicateWith(peerId)) {
+    realtime.publishHistoryMessage(peerId, wireMsg);
+    realtime.sendInboxPacket(peerId, {
+      type: 'edit',
+      messageId,
+      fromId: currentUser.value.id,
+      toId: peerId,
+      text: trimmed,
+      editedAt,
+    });
+  }
+}
+
 function handleDeleteMessage(messageId: string) {
   if (!activePeerId.value || !currentUser.value) return;
   const peerId = activePeerId.value;
-  if (peerId === PUBLIC_ROOM_ID) {
-    publicMessages.value = publicMessages.value.filter((m) => m.id !== messageId);
-    persistPublic();
-    realtime.deletePublicMessage(messageId);
-    return;
-  }
+  const list = chatsMap.value[peerId] || [];
+  const target = list.find((m) => m.id === messageId);
   chatsMap.value = {
     ...chatsMap.value,
-    [peerId]: (chatsMap.value[peerId] || []).filter((m) => m.id !== messageId),
+    [peerId]: list.filter((m) => m.id !== messageId),
   };
   persistChats();
   realtime.deleteHistoryMessage(currentUser.value.id, messageId);
+  // If deleting own message in a DM, delete it for the recipient too
+  if (target && target.fromId === currentUser.value.id && peerId !== currentUser.value.id) {
+    realtime.deleteHistoryMessage(peerId, messageId);
+    realtime.sendInboxPacket(peerId, {
+      type: 'delete',
+      messageId,
+      fromId: currentUser.value.id,
+      toId: peerId,
+    });
+  }
+}
+
+function handleDeleteChat(peerId: string) {
+  if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID) return;
+  const msgs = chatsMap.value[peerId] || [];
+  for (const m of msgs) {
+    realtime.deleteHistoryMessage(currentUser.value.id, m.id);
+  }
+  const nextChats = { ...chatsMap.value };
+  if (peerId === currentUser.value.id) {
+    nextChats[peerId] = [];
+  } else {
+    delete nextChats[peerId];
+  }
+  chatsMap.value = nextChats;
+
+  const nextUnread = { ...unreadMap.value };
+  delete nextUnread[peerId];
+  unreadMap.value = nextUnread;
+  persistChats();
+
+  if (activePeerId.value === peerId && peerId !== currentUser.value.id) {
+    activePeerId.value = null;
+  }
 }
 
 function wireVoiceEngine(targetPeerId: string, callId: string) {
@@ -1666,7 +1763,9 @@ onUnmounted(() => {
               @open-peer="openChatWithPeer"
               @typing="handleTypingEmit"
               @react="handleReaction"
+              @edit-msg="handleEditMessage"
               @delete-msg="handleDeleteMessage"
+              @delete-chat="activePeerId && handleDeleteChat(activePeerId)"
               @update-wallpaper="handleUpdateWallpaper"
               @update-wallpaper-dim="(d) => handleUpdateSettings({ ...settings, wallpaperDim: d })"
               @send-request="activePeerId && sendChatRequest(activePeerId)"

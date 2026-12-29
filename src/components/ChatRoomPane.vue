@@ -19,6 +19,8 @@ import {
   ShieldCheck,
   Calendar,
   Copy,
+  Download,
+  Pencil,
   UserPlus,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
@@ -49,7 +51,9 @@ const emit = defineEmits<{
   (e: 'open-peer', peerId: string): void;
   (e: 'typing', isTyping: boolean): void;
   (e: 'react', messageId: string, emoji: string): void;
+  (e: 'edit-msg', messageId: string, text: string): void;
   (e: 'delete-msg', messageId: string): void;
+  (e: 'delete-chat'): void;
   (e: 'update-wallpaper', dataUrl: string): void;
   (e: 'update-wallpaper-dim', dim: number): void;
   (e: 'send-request'): void;
@@ -69,8 +73,43 @@ const peerName = computed(() =>
 );
 const peerAvatar = computed(() => (isSaved.value ? '' : props.peerProfile?.avatarDataUrl || ''));
 
+const EDIT_WINDOW_MS = 60 * 60 * 1000;
 const draftText = ref('');
 const replyTarget = ref<ChatMessage | null>(null);
+const editTarget = ref<ChatMessage | null>(null);
+const confirmDeleteChat = ref(false);
+const nowTick = ref(Date.now());
+let clockTickTimer: number | null = window.setInterval(() => { nowTick.value = Date.now(); }, 30_000);
+
+function canEditMessage(msg: ChatMessage): boolean {
+  if (!canChat.value) return false;
+  if (msg.fromId !== props.currentUser.id) return false;
+  if (msg.kind !== 'text') return false;
+  return nowTick.value - msg.timestamp < EDIT_WINDOW_MS;
+}
+
+function startEditMessage(msg: ChatMessage) {
+  if (!canEditMessage(msg)) return;
+  activeMenuMsgId.value = null;
+  replyTarget.value = null;
+  editTarget.value = msg;
+  draftText.value = msg.text;
+}
+
+function cancelEdit() {
+  editTarget.value = null;
+  draftText.value = '';
+}
+
+function downloadPeerAvatar() {
+  if (!peerAvatar.value) return;
+  const a = document.createElement('a');
+  a.href = peerAvatar.value;
+  a.download = `zahra-princess-${props.peerId}.jpg`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
 const scrollArea = ref<HTMLElement | null>(null);
 const activeMenuMsgId = ref<string | null>(null);
 const showWallpaperMenu = ref(false);
@@ -120,6 +159,7 @@ async function copyPeerId() {
     await navigator.clipboard.writeText(`@${props.peerId}`);
     idCopied.value = true;
     if (copyTimer) window.clearTimeout(copyTimer);
+  if (clockTickTimer) window.clearInterval(clockTickTimer);
     copyTimer = window.setTimeout(() => { idCopied.value = false; }, 1800);
   } catch {
     // ignore
@@ -139,7 +179,7 @@ let lastTypingSentAt = 0;
 
 
 
-watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
+watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; editTarget.value = null; confirmDeleteChat.value = false; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
 
 watch(
   () => [props.peerId, props.messages.length],
@@ -186,6 +226,14 @@ function submitText() {
   const txt = draftText.value.trim();
   if (!txt) return;
   stopTypingNow();
+  if (editTarget.value) {
+    if (canEditMessage(editTarget.value)) {
+      emit('edit-msg', editTarget.value.id, txt);
+    }
+    editTarget.value = null;
+    draftText.value = '';
+    return;
+  }
   emit('send-text', txt, replyTarget.value ?? undefined);
   draftText.value = '';
   replyTarget.value = null;
@@ -350,6 +398,18 @@ onUnmounted(() => {
       </div>
 
       <div class="flex items-center gap-1.5 shrink-0">
+        <!-- Delete Whole Chat Button -->
+        <button
+          v-if="messages.length > 0"
+          type="button"
+          @click.stop="showWallpaperMenu = false; confirmDeleteChat = true"
+          class="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-rose-500/10 hover:text-rose-500 transition"
+          :aria-label="t.deleteChatBtn"
+          :title="t.deleteChatBtn"
+        >
+          <Trash2 class="w-4 h-4" />
+        </button>
+
         <!-- Anytime Wallpaper Button -->
         <div class="relative">
           <button
@@ -481,6 +541,7 @@ onUnmounted(() => {
 
           <!-- Meta row -->
           <div class="flex items-center justify-end gap-1.5 mt-1 text-[10px] opacity-75">
+            <span v-if="msg.editedAt" class="text-[9px] font-semibold opacity-85">{{ t.editedBadge }}</span>
             <span class="font-mono-num">{{ formatClockTime(msg.timestamp, lang) }}</span>
             <template v-if="msg.fromId === currentUser.id">
               <span
@@ -536,6 +597,16 @@ onUnmounted(() => {
             <Reply class="w-4 h-4" />
           </button>
           <button
+            v-if="canEditMessage(msg)"
+            type="button"
+            @click="startEditMessage(msg)"
+            class="w-8 h-8 rounded-lg hover:bg-slate-100 dark:hover:bg-white/10 accent-text flex items-center justify-center"
+            :aria-label="t.editMessage"
+            :title="t.editMessage"
+          >
+            <Pencil class="w-4 h-4" />
+          </button>
+          <button
             v-if="canChat"
             type="button"
             @click="emit('delete-msg', msg.id); activeMenuMsgId = null"
@@ -549,14 +620,30 @@ onUnmounted(() => {
     </div>
 
     <!-- Reply & Error Banners -->
-    <div v-if="micError" class="px-4 py-2 bg-rose-500/10 text-rose-500 text-xs flex items-center justify-between">
+    <div v-if="micError" class="relative z-20 px-4 py-2 bg-rose-500/10 text-rose-500 text-xs flex items-center justify-between">
       <span>{{ micError }}</span>
       <button type="button" @click="micError = ''" class="p-1"><X class="w-3.5 h-3.5" /></button>
     </div>
 
     <div
+      v-if="editTarget"
+      class="relative z-20 px-4 py-2 bg-white dark:bg-[#131A26] border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
+    >
+      <div class="min-w-0 flex items-center gap-2">
+        <Pencil class="w-4 h-4 accent-text shrink-0" />
+        <div class="min-w-0">
+          <p class="text-[11px] font-bold accent-text">{{ t.editingLabel }}</p>
+          <p class="text-xs text-slate-500 truncate">{{ editTarget.text }}</p>
+        </div>
+      </div>
+      <button type="button" @click="cancelEdit" class="min-w-[36px] min-h-[36px] flex items-center justify-center">
+        <X class="w-4 h-4" />
+      </button>
+    </div>
+
+    <div
       v-if="replyTarget"
-      class="px-4 py-2 bg-white dark:bg-[#131A26] border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
+      class="relative z-20 px-4 py-2 bg-white dark:bg-[#131A26] border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
     >
       <div class="min-w-0">
         <p class="text-[11px] font-bold accent-text">{{ t.replyingTo }}</p>
@@ -675,7 +762,8 @@ onUnmounted(() => {
         class="min-w-[44px] min-h-[44px] rounded-xl accent-bg flex items-center justify-center shrink-0 hover:opacity-90 active:scale-95 transition"
         aria-label="Send message"
       >
-        <Send class="w-5 h-5" />
+        <Check v-if="editTarget" class="w-5 h-5" />
+        <Send v-else class="w-5 h-5" />
       </button>
       <button
         v-else
@@ -727,7 +815,16 @@ onUnmounted(() => {
                 :online="!!presence?.online"
               />
             </button>
-            <h4 class="text-lg font-extrabold mt-3 break-words max-w-full">{{ peerName }}</h4>
+            <button
+              v-if="peerAvatar"
+              type="button"
+              @click="downloadPeerAvatar"
+              class="mt-2.5 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl accent-soft-bg accent-text text-[11px] font-bold hover:opacity-90"
+            >
+              <Download class="w-3.5 h-3.5" />
+              <span>{{ t.downloadAvatarBtn }}</span>
+            </button>
+            <h4 class="text-lg font-extrabold mt-2.5 break-words max-w-full">{{ peerName }}</h4>
             <button
               type="button"
               @click="copyPeerId"
@@ -832,6 +929,15 @@ onUnmounted(() => {
             </button>
 
             <button
+              v-if="messages.length > 0"
+              type="button"
+              @click="showProfileModal = false; confirmDeleteChat = true"
+              class="w-full min-h-[40px] rounded-xl bg-rose-500/10 text-rose-500 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-rose-500/20"
+            >
+              <Trash2 class="w-4 h-4" />
+              <span>{{ t.deleteChatBtn }}</span>
+            </button>
+            <button
               type="button"
               @click="showProfileModal = false"
               class="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-600 dark:text-slate-300"
@@ -843,20 +949,66 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- Delete Whole Chat Confirmation Modal -->
+    <div
+      v-if="confirmDeleteChat"
+      @click="confirmDeleteChat = false"
+      class="fixed inset-0 z-[55] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div
+        @click.stop
+        class="w-full max-w-xs rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl text-center"
+      >
+        <div class="w-12 h-12 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center mx-auto">
+          <Trash2 class="w-6 h-6" />
+        </div>
+        <div class="space-y-1">
+          <h3 class="text-sm font-extrabold">{{ t.deleteChatTitle }}</h3>
+          <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">{{ t.deleteChatConfirm }}</p>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            @click="confirmDeleteChat = false"
+            class="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold"
+          >
+            {{ t.cancelBtn }}
+          </button>
+          <button
+            type="button"
+            @click="confirmDeleteChat = false; emit('delete-chat')"
+            class="min-h-[42px] rounded-xl bg-rose-500 text-white text-xs font-bold hover:opacity-95"
+          >
+            {{ t.deleteChatAction }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- Fullscreen Avatar Preview -->
     <div
       v-if="avatarFullscreen && peerAvatar"
       @click="avatarFullscreen = false"
       class="fixed inset-0 z-[60] bg-black/90 backdrop-blur-md flex items-center justify-center p-4"
     >
-      <button
-        type="button"
-        @click="avatarFullscreen = false"
-        class="absolute top-4 end-4 min-w-[42px] min-h-[42px] rounded-full bg-white/10 text-white flex items-center justify-center"
-        :aria-label="t.close"
-      >
-        <X class="w-5 h-5" />
-      </button>
+      <div class="absolute top-4 end-4 flex items-center gap-2">
+        <button
+          type="button"
+          @click.stop="downloadPeerAvatar"
+          class="min-h-[42px] px-3.5 rounded-full bg-white/15 text-white text-xs font-bold flex items-center gap-1.5 hover:bg-white/25"
+        >
+          <Download class="w-4 h-4" />
+          <span>{{ t.downloadAvatarBtn }}</span>
+        </button>
+        <button
+          type="button"
+          @click="avatarFullscreen = false"
+          class="min-w-[42px] min-h-[42px] rounded-full bg-white/15 text-white flex items-center justify-center hover:bg-white/25"
+          :aria-label="t.close"
+        >
+          <X class="w-5 h-5" />
+        </button>
+      </div>
       <img
         :src="peerAvatar"
         :alt="peerName"

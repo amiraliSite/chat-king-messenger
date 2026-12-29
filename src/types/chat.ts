@@ -41,6 +41,7 @@ export interface ChatMessage {
   replyPreview?: string;
   reactions?: Record<string, string>;
   timestamp: number;
+  editedAt?: number;
   status: MessageStatus;
 }
 
@@ -148,6 +149,20 @@ export type InboxWirePacket =
   | {
       type: 'relation';
       payload: RelationWirePacket;
+    }
+  | {
+      type: 'edit';
+      messageId: string;
+      fromId: string;
+      toId: string;
+      text: string;
+      editedAt: number;
+    }
+  | {
+      type: 'delete';
+      messageId: string;
+      fromId: string;
+      toId: string;
     };
 
 export type AuditEventType = 'visit' | 'register' | 'login' | 'admin_fail';
