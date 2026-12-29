@@ -4,6 +4,7 @@ import {
   Camera,
   Check,
   Globe,
+  ImagePlus,
   KeyRound,
   LogOut,
   Moon,
@@ -25,6 +26,7 @@ const props = defineProps<{
   connectionState: ConnectionState;
   connectedEndpoint: string;
   isInstalled: boolean;
+  wallpaperUrl?: string;
 }>();
 
 const emit = defineEmits<{
@@ -32,6 +34,7 @@ const emit = defineEmits<{
   (e: 'update-settings', updated: UserSettings): void;
   (e: 'install-app'): void;
   (e: 'logout'): void;
+  (e: 'update-wallpaper', dataUrl: string): void;
 }>();
 
 const t = computed(() => COPY[props.settings.lang]);
@@ -95,6 +98,25 @@ async function updatePassword() {
     updatedAt: Date.now(),
   });
   newPassword.value = '';
+  showToast(t.value.savedToast);
+}
+
+async function onWallpaperPick(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    const compressed = await compressImageFile(file, 960, 0.72, false);
+    emit('update-wallpaper', compressed);
+    showToast(t.value.savedToast);
+  } catch {
+    // ignore
+  }
+  input.value = '';
+}
+
+function removeWallpaper() {
+  emit('update-wallpaper', '');
   showToast(t.value.savedToast);
 }
 
@@ -213,6 +235,65 @@ function patchSettings(partial: Partial<UserSettings>) {
             <span class="w-3.5 h-3.5 rounded-full shrink-0" :style="{ backgroundColor: ac.color }" />
             <span class="truncate">{{ settings.lang === 'fa' ? ac.labelFa : ac.labelEn }}</span>
           </button>
+        </div>
+      </div>
+
+      <!-- Chat Wallpaper (Anytime Background Photo) -->
+      <div class="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <p class="text-xs font-bold flex items-center gap-1.5">
+              <ImagePlus class="w-4 h-4 accent-text" />
+              <span>{{ t.wallpaperSection }}</span>
+            </p>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{{ t.wallpaperHint }}</p>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-3">
+          <div
+            class="w-16 h-16 rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden shrink-0 bg-slate-100 dark:bg-[#0B0F17] flex items-center justify-center bg-cover bg-center relative"
+            :style="wallpaperUrl ? { backgroundImage: `url(${wallpaperUrl})` } : undefined"
+          >
+            <div
+              v-if="wallpaperUrl"
+              class="absolute inset-0"
+              :style="{ backgroundColor: `rgba(8, 12, 20, ${(settings.wallpaperDim ?? 35) / 100})` }"
+            />
+            <ImagePlus v-else class="w-5 h-5 text-slate-400" />
+          </div>
+
+          <div class="flex flex-wrap gap-2">
+            <label class="min-h-[40px] px-4 rounded-xl accent-soft-bg accent-text text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer hover:opacity-90">
+              <ImagePlus class="w-4 h-4" />
+              <span>{{ wallpaperUrl ? t.wallpaperChange : t.wallpaperPick }}</span>
+              <input type="file" accept="image/*" class="hidden" @change="onWallpaperPick" />
+            </label>
+            <button
+              v-if="wallpaperUrl"
+              type="button"
+              @click="removeWallpaper"
+              class="min-h-[40px] px-3.5 rounded-xl bg-rose-500/10 text-rose-500 text-xs font-bold inline-flex items-center gap-1.5 hover:bg-rose-500/15"
+            >
+              <Trash2 class="w-4 h-4" />
+              <span>{{ t.wallpaperRemove }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="wallpaperUrl" class="space-y-1">
+          <div class="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+            <span>{{ t.wallpaperDim }}</span>
+            <span class="font-mono-num">{{ settings.wallpaperDim ?? 35 }}%</span>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="80"
+            :value="settings.wallpaperDim ?? 35"
+            @input="patchSettings({ wallpaperDim: Number(($event.target as HTMLInputElement).value) })"
+            class="w-full accent-amber-500"
+          />
         </div>
       </div>
 

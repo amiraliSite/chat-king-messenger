@@ -8,6 +8,7 @@ import {
   Mic,
   Square,
   Image as ImageIcon,
+  ImagePlus,
   Check,
   CheckCheck,
   Reply,
@@ -32,6 +33,8 @@ const props = defineProps<{
   onlineCount?: number;
   memberCount?: number;
   publicTypingLabel?: string;
+  wallpaperUrl?: string;
+  wallpaperDim?: number;
 }>();
 
 const emit = defineEmits<{
@@ -44,6 +47,8 @@ const emit = defineEmits<{
   (e: 'typing', isTyping: boolean): void;
   (e: 'react', messageId: string, emoji: string): void;
   (e: 'delete-msg', messageId: string): void;
+  (e: 'update-wallpaper', dataUrl: string): void;
+  (e: 'update-wallpaper-dim', dim: number): void;
 }>();
 
 const t = computed(() => COPY[props.lang]);
@@ -59,6 +64,7 @@ const draftText = ref('');
 const replyTarget = ref<ChatMessage | null>(null);
 const scrollArea = ref<HTMLElement | null>(null);
 const activeMenuMsgId = ref<string | null>(null);
+const showWallpaperMenu = ref(false);
 const quickEmojis = ['❤️', '👍', '🔥', '😂', '👑'];
 
 // Voice recorder state
@@ -79,7 +85,7 @@ function getSenderAvatar(msg: ChatMessage): string {
   return props.directory?.[msg.fromId]?.avatarDataUrl || msg.senderAvatar || '';
 }
 
-watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; activeMenuMsgId.value = null; });
+watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; activeMenuMsgId.value = null; showWallpaperMenu.value = false; });
 
 watch(
   () => [props.peerId, props.messages.length],
@@ -129,6 +135,20 @@ function submitText() {
   draftText.value = '';
   replyTarget.value = null;
   emit('typing', false);
+}
+
+async function handleWallpaperPick(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    const compressed = await compressImageFile(file, 960, 0.72, false);
+    emit('update-wallpaper', compressed);
+    showWallpaperMenu.value = false;
+  } catch {
+    // ignore
+  }
+  input.value = '';
 }
 
 async function handleImagePick(event: Event) {
@@ -209,9 +229,20 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="flex flex-col h-full bg-slate-100/70 dark:bg-[#080C14] ck-royal-glow">
+  <div class="relative flex flex-col h-full bg-slate-100/70 dark:bg-[#080C14] ck-royal-glow overflow-hidden">
+    <!-- Custom Chat Wallpaper Layer -->
+    <div
+      v-if="wallpaperUrl"
+      class="absolute inset-0 bg-cover bg-center pointer-events-none z-0"
+      :style="{ backgroundImage: `url(${wallpaperUrl})` }"
+    />
+    <div
+      v-if="wallpaperUrl"
+      class="absolute inset-0 pointer-events-none z-0"
+      :style="{ backgroundColor: `rgba(8, 12, 20, ${(wallpaperDim ?? 35) / 100})` }"
+    />
     <!-- Top Conversation Header -->
-    <header class="shrink-0 h-14 px-3 sm:px-4 bg-white/90 dark:bg-[#131A26]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+    <header class="relative z-20 shrink-0 h-14 px-3 sm:px-4 bg-white/90 dark:bg-[#131A26]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
       <div class="flex items-center gap-2.5 min-w-0">
         <button
           type="button"
@@ -262,25 +293,74 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <button
-        v-if="!isSaved && !isPublic"
-        type="button"
-        @click="emit('start-call')"
-        class="min-h-[42px] px-3.5 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
-      >
-        <Phone class="w-4 h-4" />
-        <span class="hidden sm:inline">{{ t.voiceCall }}</span>
-      </button>
-      <span
-        v-else-if="isPublic"
-        class="text-[11px] font-bold px-2.5 py-1 rounded-xl accent-soft-bg accent-text shrink-0"
-      >
-        {{ lang === 'fa' ? 'تاریخچه دائمی' : 'Persistent' }}
-      </span>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <!-- Anytime Wallpaper Button -->
+        <div class="relative">
+          <button
+            type="button"
+            @click.stop="showWallpaperMenu = !showWallpaperMenu"
+            class="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition"
+            :aria-label="t.wallpaperPick"
+            :title="t.wallpaperPick"
+          >
+            <ImagePlus class="w-4 h-4" />
+          </button>
+          <div
+            v-if="showWallpaperMenu"
+            @click.stop
+            class="absolute end-0 top-12 w-60 rounded-2xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-700 shadow-2xl p-3.5 space-y-3 z-40"
+          >
+            <p class="text-xs font-extrabold">{{ t.wallpaperSection }}</p>
+            <label class="w-full min-h-[40px] px-3 rounded-xl accent-bg text-xs font-bold flex items-center justify-center gap-2 cursor-pointer hover:opacity-95">
+              <ImagePlus class="w-4 h-4" />
+              <span>{{ wallpaperUrl ? t.wallpaperChange : t.wallpaperPick }}</span>
+              <input type="file" accept="image/*" class="hidden" @change="handleWallpaperPick" />
+            </label>
+            <div v-if="wallpaperUrl" class="space-y-1.5">
+              <div class="flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                <span>{{ t.wallpaperDim }}</span>
+                <span class="font-mono-num">{{ wallpaperDim ?? 35 }}%</span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="80"
+                :value="wallpaperDim ?? 35"
+                @input="emit('update-wallpaper-dim', Number(($event.target as HTMLInputElement).value))"
+                class="w-full accent-amber-500"
+              />
+              <button
+                type="button"
+                @click="emit('update-wallpaper', ''); showWallpaperMenu = false"
+                class="w-full min-h-[36px] rounded-xl bg-rose-500/10 text-rose-500 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-rose-500/15"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+                <span>{{ t.wallpaperRemove }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <button
+          v-if="!isSaved && !isPublic"
+          type="button"
+          @click="emit('start-call')"
+          class="min-h-[42px] px-3.5 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
+        >
+          <Phone class="w-4 h-4" />
+          <span class="hidden sm:inline">{{ t.voiceCall }}</span>
+        </button>
+        <span
+          v-else-if="isPublic"
+          class="text-[11px] font-bold px-2.5 py-1 rounded-xl accent-soft-bg accent-text shrink-0"
+        >
+          {{ lang === 'fa' ? 'تاریخچه دائمی' : 'Persistent' }}
+        </span>
+      </div>
     </header>
 
     <!-- Message Stream -->
-    <div ref="scrollArea" class="flex-1 overflow-y-auto p-3 sm:p-5 space-y-3" @click="activeMenuMsgId = null">
+    <div ref="scrollArea" class="relative z-10 flex-1 overflow-y-auto p-3 sm:p-5 space-y-3" @click="activeMenuMsgId = null; showWallpaperMenu = false">
       <div v-if="messages.length === 0" class="h-full flex flex-col items-center justify-center text-center px-6 py-12">
         <div
           v-if="isPublic"
@@ -289,8 +369,8 @@ onUnmounted(() => {
           <Globe class="w-9 h-9" />
         </div>
         <AvatarBadge v-else :name="peerName" :avatar="peerAvatar" size="xl" :is-saved="isSaved" />
-        <p class="text-base font-bold mt-4">{{ peerName }}</p>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-xs leading-relaxed">
+        <p class="text-base font-bold mt-4" :class="wallpaperUrl ? 'text-white drop-shadow' : ''">{{ peerName }}</p>
+        <p class="text-xs mt-1 max-w-xs leading-relaxed" :class="wallpaperUrl ? 'text-white/85 drop-shadow' : 'text-slate-500 dark:text-slate-400'">
           {{
             isPublic
               ? t.publicRoomEmpty
@@ -361,8 +441,20 @@ onUnmounted(() => {
           <div class="flex items-center justify-end gap-1.5 mt-1 text-[10px] opacity-75">
             <span class="font-mono-num">{{ formatClockTime(msg.timestamp, lang) }}</span>
             <template v-if="msg.fromId === currentUser.id">
-              <CheckCheck v-if="msg.status === 'seen' || msg.status === 'delivered'" class="w-3.5 h-3.5" />
-              <Check v-else class="w-3.5 h-3.5" />
+              <span
+                v-if="msg.status === 'seen'"
+                class="inline-flex items-center ck-tick-seen"
+                :title="t.tickSeen"
+              >
+                <CheckCheck class="w-4 h-4 stroke-[2.5]" />
+              </span>
+              <span
+                v-else
+                class="inline-flex items-center opacity-75"
+                :title="t.tickSent"
+              >
+                <Check class="w-3.5 h-3.5" />
+              </span>
             </template>
           </div>
 
@@ -436,7 +528,7 @@ onUnmounted(() => {
     <!-- Composer Bar -->
     <form
       @submit.prevent="submitText"
-      class="shrink-0 p-2.5 sm:p-3 bg-white dark:bg-[#131A26] border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 pb-safe"
+      class="relative z-20 shrink-0 p-2.5 sm:p-3 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 pb-safe"
     >
       <!-- Photo Upload -->
       <label class="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0">

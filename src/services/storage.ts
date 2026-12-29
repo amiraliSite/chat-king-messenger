@@ -238,3 +238,13 @@ export async function saveAuditPersistent(entries: AuditEntry[]): Promise<void> 
     // ignore
   }
 }
+
+export async function loadWallpaperPersistent(): Promise<string> {
+  const saved = await kvGet<string>('chat_wallpaper_v1');
+  if (typeof saved === 'string') return saved;
+  return '';
+}
+
+export async function saveWallpaperPersistent(dataUrl: string): Promise<void> {
+  await kvSet('chat_wallpaper_v1', dataUrl || '');
+}

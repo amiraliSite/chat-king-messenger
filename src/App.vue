@@ -26,12 +26,14 @@ import {
   loadCallsPersistent,
   loadChatsPersistent,
   loadPublicMessagesPersistent,
+  loadWallpaperPersistent,
   loadUnreadPersistent,
   saveAuditPersistent,
   saveCallsPersistent,
   saveChatsPersistent,
   saveProfilePersistent,
   savePublicMessagesPersistent,
+  saveWallpaperPersistent,
   saveUnreadPersistent,
 } from './services/storage';
 import { VoiceCallEngine } from './services/webrtc';
@@ -62,6 +64,7 @@ const defaultSettings: UserSettings = {
   vibrationEnabled: true,
   relayMode: 'cloud',
   customServerUrl: '',
+  wallpaperDim: 35,
 };
 
 function loadSettings(): UserSettings {
@@ -106,6 +109,81 @@ const presenceMap = computed<Record<string, PresenceInfo>>(() => {
 const typingMap = ref<Record<string, boolean>>({});
 const dmTypingTimers: Record<string, number> = {};
 const lastRetryByPeer: Record<string, number> = {};
+
+function isCurrentlyViewingPeer(peerId: string): boolean {
+  if (!peerId) return false;
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return false;
+  return activeTab.value === 'chats' && activePeerId.value === peerId;
+}
+
+function applySeenCursor(peerId: string, seenUpTo: number) {
+  if (!currentUser.value || !peerId || !seenUpTo) return;
+  const prev = seenCursors.value[peerId] || 0;
+  if (seenUpTo > prev) {
+    seenCursors.value = { ...seenCursors.value, [peerId]: seenUpTo };
+  }
+  const effectiveUpTo = Math.max(prev, seenUpTo);
+  const list = chatsMap.value[peerId];
+  if (!list || !list.length) return;
+  let changed = false;
+  const nextList = list.map((m) => {
+    if (m.fromId === currentUser.value!.id && m.status !== 'seen' && m.timestamp <= effectiveUpTo) {
+      changed = true;
+      return { ...m, status: 'seen' as const };
+    }
+    return m;
+  });
+  if (changed) {
+    chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+    persistChats();
+  }
+}
+
+function markConversationSeen(peerId: string) {
+  if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID || peerId === currentUser.value.id) return;
+  const prevMsgs = chatsMap.value[peerId] || [];
+  const unseenMsgs = prevMsgs.filter((m) => m.fromId === peerId && m.status !== 'seen');
+  const hadUnread = !!unreadMap.value[peerId];
+
+  if (hadUnread) {
+    unreadMap.value = { ...unreadMap.value, [peerId]: 0 };
+  }
+
+  if (unseenMsgs.length > 0) {
+    const unseenIds = unseenMsgs.map((m) => m.id);
+    const unseenSet = new Set(unseenIds);
+    const maxTs = unseenMsgs.reduce((acc, m) => Math.max(acc, m.timestamp), 0);
+    chatsMap.value = {
+      ...chatsMap.value,
+      [peerId]: prevMsgs.map((m) => (unseenSet.has(m.id) ? { ...m, status: 'seen' } : m)),
+    };
+    persistChats();
+    realtime.sendInboxPacket(peerId, {
+      type: 'ack',
+      messageIds: unseenIds,
+      fromId: currentUser.value.id,
+      toId: peerId,
+      status: 'seen',
+    });
+    if (maxTs > 0) {
+      realtime.publishSeenCursor(peerId, maxTs);
+    }
+  } else if (hadUnread) {
+    persistChats();
+  }
+}
+
+function handleUpdateWallpaper(dataUrl: string) {
+  chatWallpaperUrl.value = dataUrl;
+  saveWallpaperPersistent(dataUrl);
+}
+
+function handleForegroundVisibility() {
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+  if (activeTab.value === 'chats' && activePeerId.value && activePeerId.value !== PUBLIC_ROOM_ID) {
+    markConversationSeen(activePeerId.value);
+  }
+}
 
 function setPeerTyping(peerId: string, isTyping: boolean) {
   if (!peerId) return;
@@ -171,6 +249,8 @@ const chatsMap = ref<Record<string, ChatMessage[]>>({});
 const publicMessages = ref<ChatMessage[]>([]);
 const publicUnread = ref(0);
 const unreadMap = ref<Record<string, number>>({});
+const seenCursors = ref<Record<string, number>>({});
+const chatWallpaperUrl = ref<string>('');
 const callsLog = ref<CallRecord[]>([]);
 const auditEntries = ref<AuditEntry[]>(loadAuditLogSync());
 const connectionState = ref<ConnectionState>('connecting');
@@ -357,7 +437,7 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
   ensurePeerConversation(peerId);
   const list = chatsMap.value[peerId] || [];
   const existingIdx = list.findIndex((m) => m.id === msg.id);
-  const isViewing = activeTab.value === 'chats' && activePeerId.value === peerId;
+  const isViewing = isCurrentlyViewingPeer(peerId);
 
   if (existingIdx >= 0) {
     const existing = list[existingIdx];
@@ -382,9 +462,18 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
     return;
   }
 
+  const cursorTs = seenCursors.value[peerId] || 0;
+  const resolvedStatus =
+    msg.fromId === myId
+      ? cursorTs && msg.timestamp <= cursorTs
+        ? 'seen'
+        : msg.status
+      : isViewing
+        ? 'seen'
+        : 'delivered';
   const nextMsg: ChatMessage = {
     ...msg,
-    status: msg.fromId === myId ? msg.status : isViewing ? 'seen' : 'delivered',
+    status: resolvedStatus,
   };
   const nextList = [...list, nextMsg].sort((a, b) => a.timestamp - b.timestamp);
   chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
@@ -515,15 +604,23 @@ function setupRealtime(userId: string) {
         msg.fromId !== currentUser.value.id &&
         Date.now() - msg.timestamp < 90_000;
       upsertHistoryMessage(msg, isFreshIncoming);
-      if (isFreshIncoming && currentUser.value) {
-        const isViewing = activeTab.value === 'chats' && activePeerId.value === msg.fromId;
-        realtime.sendInboxPacket(msg.fromId, {
-          type: 'ack',
-          messageIds: [msg.id],
-          fromId: currentUser.value.id,
-          toId: msg.fromId,
-          status: isViewing ? 'seen' : 'delivered',
-        });
+      if (currentUser.value && msg.fromId !== currentUser.value.id) {
+        const alreadySeen = (chatsMap.value[msg.fromId] || []).some(
+          (m) => m.id === msg.id && m.status === 'seen'
+        );
+        const viewingNow = isCurrentlyViewingPeer(msg.fromId);
+        if (viewingNow) {
+          realtime.publishSeenCursor(msg.fromId, msg.timestamp);
+        }
+        if (isFreshIncoming || viewingNow || alreadySeen) {
+          realtime.sendInboxPacket(msg.fromId, {
+            type: 'ack',
+            messageIds: [msg.id],
+            fromId: currentUser.value.id,
+            toId: msg.fromId,
+            status: viewingNow || alreadySeen ? 'seen' : 'delivered',
+          });
+        }
       }
     },
     onHistoryMessageDelete(msgId) {
@@ -561,6 +658,9 @@ function setupRealtime(userId: string) {
         persistChats();
       }
     },
+    onSeenCursor(data) {
+      applySeenCursor(data.peerId, data.seenUpTo);
+    },
     onInboxPacket(packet) {
       if (!currentUser.value) return;
       if (packet.type === 'message') {
@@ -570,15 +670,19 @@ function setupRealtime(userId: string) {
         }
         upsertHistoryMessage(msg, true);
         if (msg.fromId !== currentUser.value.id) {
-          const isViewing =
-            activeTab.value === 'chats' &&
-            activePeerId.value === (msg.fromId === currentUser.value.id ? msg.toId : msg.fromId);
+          const viewingNow = isCurrentlyViewingPeer(msg.fromId);
+          const alreadySeen = (chatsMap.value[msg.fromId] || []).some(
+            (m) => m.id === msg.id && m.status === 'seen'
+          );
+          if (viewingNow) {
+            realtime.publishSeenCursor(msg.fromId, msg.timestamp);
+          }
           realtime.sendInboxPacket(msg.fromId, {
             type: 'ack',
             messageIds: [msg.id],
             fromId: currentUser.value.id,
             toId: msg.fromId,
-            status: isViewing ? 'seen' : 'delivered',
+            status: viewingNow || alreadySeen ? 'seen' : 'delivered',
           });
         }
       } else if (packet.type === 'ack') {
@@ -664,6 +768,7 @@ function handleLogout() {
   localStorage.removeItem(SESSION_KEY);
   currentUser.value = null;
   activePeerId.value = null;
+  seenCursors.value = {};
   setupRealtime('');
 }
 
@@ -740,23 +845,7 @@ function openChatWithPeer(peerId: string) {
   ensurePeerConversation(peerId);
   activePeerId.value = peerId;
   activeTab.value = 'chats';
-  if (unreadMap.value[peerId]) {
-    const prevMsgs = chatsMap.value[peerId] || [];
-    const unseenIds = prevMsgs
-      .filter((m) => m.fromId === peerId && m.status !== 'seen')
-      .map((m) => m.id);
-    unreadMap.value = { ...unreadMap.value, [peerId]: 0 };
-    persistChats();
-    if (unseenIds.length > 0 && currentUser.value && peerId !== currentUser.value.id) {
-      realtime.sendInboxPacket(peerId, {
-        type: 'ack',
-        messageIds: unseenIds,
-        fromId: currentUser.value.id,
-        toId: peerId,
-        status: 'seen',
-      });
-    }
-  }
+  markConversationSeen(peerId);
 }
 
 function sendChatMessage(
@@ -1125,11 +1214,16 @@ onMounted(async () => {
   await checkSecretRoute();
 
   // Hydrate persistent profiles, public messages, and audit entries from IndexedDB
-  const [persistedProfiles, persistedPublic, persistedAudit] = await Promise.all([
+  document.addEventListener('visibilitychange', handleForegroundVisibility);
+  window.addEventListener('focus', handleForegroundVisibility);
+
+  const [persistedProfiles, persistedPublic, persistedAudit, persistedWallpaper] = await Promise.all([
     loadAllProfilesPersistent(),
     loadPublicMessagesPersistent(),
     loadAuditPersistent(),
+    loadWallpaperPersistent(),
   ]);
+  if (persistedWallpaper) chatWallpaperUrl.value = persistedWallpaper;
   directory.value = { ...persistedProfiles, ...directory.value };
   if (persistedPublic.length > 0) publicMessages.value = persistedPublic;
   if (persistedAudit.length > 0) {
@@ -1160,6 +1254,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('hashchange', checkSecretRoute);
+  document.removeEventListener('visibilitychange', handleForegroundVisibility);
+  window.removeEventListener('focus', handleForegroundVisibility);
   realtime.disconnect();
   voiceEngine.cleanup();
   if (presenceTickTimer) window.clearInterval(presenceTickTimer);
@@ -1415,6 +1511,8 @@ onUnmounted(() => {
               :online-count="onlineCount"
               :member-count="memberCount"
               :public-typing-label="publicTypingLabel"
+              :wallpaper-url="chatWallpaperUrl"
+              :wallpaper-dim="settings.wallpaperDim ?? 35"
               @back="activePeerId = null"
               @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
@@ -1424,6 +1522,8 @@ onUnmounted(() => {
               @typing="handleTypingEmit"
               @react="handleReaction"
               @delete-msg="handleDeleteMessage"
+              @update-wallpaper="handleUpdateWallpaper"
+              @update-wallpaper-dim="(d) => handleUpdateSettings({ ...settings, wallpaperDim: d })"
             />
             <div v-else class="flex-1 flex flex-col items-center justify-center p-8 text-center">
               <div class="w-16 h-16 rounded-2xl accent-soft-bg accent-text flex items-center justify-center mb-4">
@@ -1468,8 +1568,10 @@ onUnmounted(() => {
             :connection-state="connectionState"
             :connected-endpoint="connectedEndpoint"
             :is-installed="isInstalled"
+            :wallpaper-url="chatWallpaperUrl"
             @update-profile="handleUpdateProfile"
             @update-settings="handleUpdateSettings"
+            @update-wallpaper="handleUpdateWallpaper"
             @install-app="handleInstallApp"
             @logout="handleLogout"
           />

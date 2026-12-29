@@ -7,9 +7,11 @@
     --ck-accent-end: #f0c65d;
     --ck-accent-soft: rgba(217, 155, 30, 0.14);
     --ck-accent-contrast: #0b0f17;
+    --ck-tick-seen: #0369a1;
   }
 
   [data-accent="gold"] {
+    --ck-tick-seen: #0369a1;
     --ck-accent: #e5b84b;
     --ck-accent-end: #f6d77d;
     --ck-accent-soft: rgba(229, 184, 75, 0.16);
@@ -17,6 +19,7 @@
   }
 
   [data-accent="sapphire"] {
+    --ck-tick-seen: #bae6fd;
     --ck-accent: #3b82f6;
     --ck-accent-end: #60a5fa;
     --ck-accent-soft: rgba(59, 130, 246, 0.16);
@@ -24,6 +27,7 @@
   }
 
   [data-accent="emerald"] {
+    --ck-tick-seen: #064e3b;
     --ck-accent: #10b981;
     --ck-accent-end: #34d399;
     --ck-accent-soft: rgba(16, 185, 129, 0.16);
@@ -31,6 +35,7 @@
   }
 
   [data-accent="ruby"] {
+    --ck-tick-seen: #fef08a;
     --ck-accent: #f43f5e;
     --ck-accent-end: #fb7185;
     --ck-accent-soft: rgba(244, 63, 94, 0.16);
@@ -98,4 +103,9 @@
   background-image:
     radial-gradient(600px circle at 85% 10%, rgba(229, 184, 75, 0.08), transparent 60%),
     radial-gradient(500px circle at 15% 85%, rgba(59, 130, 246, 0.06), transparent 60%);
+}
+
+.ck-tick-seen {
+  color: var(--ck-tick-seen);
+  opacity: 1 !important;
 }

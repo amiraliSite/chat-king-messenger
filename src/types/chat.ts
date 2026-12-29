@@ -80,6 +80,7 @@ export interface UserSettings {
   vibrationEnabled: boolean;
   relayMode: RelayMode;
   customServerUrl: string;
+  wallpaperDim?: number;
 }
 
 export interface RTCSignalPacket {

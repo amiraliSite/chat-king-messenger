@@ -30,6 +30,7 @@ export interface RealtimeListeners {
   onHistoryMessage?: (msg: ChatMessage) => void;
   onHistoryMessageDelete?: (msgId: string) => void;
   onHistoryReaction?: (data: { messageId: string; fromId: string; emoji: string }) => void;
+  onSeenCursor?: (data: { peerId: string; seenUpTo: number }) => void;
   onRTCSignal?: (signal: RTCSignalPacket) => void;
   onAuditEntry?: (entry: AuditEntry) => void;
 }
@@ -231,6 +232,7 @@ export class ChatKingRealtime {
         client.subscribe(`${NAMESPACE}/rtc/${this.currentUserId}`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/history/${this.currentUserId}/+`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/hreact/${this.currentUserId}/+`, { qos: 1 });
+        client.subscribe(`${NAMESPACE}/seen/${this.currentUserId}/+`, { qos: 1 });
 
         // Immediately sync own profile & live presence onto this broker so all peers match
         if (this.currentProfile) {
@@ -323,6 +325,10 @@ export class ChatKingRealtime {
         if (data && data.messageId && data.fromId && data.emoji) {
           this.listeners.onHistoryReaction?.(data);
         }
+      } else if (topic.startsWith(`${NAMESPACE}/seen/${this.currentUserId}/`)) {
+        if (data && data.peerId && typeof data.seenUpTo === 'number') {
+          this.listeners.onSeenCursor?.({ peerId: data.peerId, seenUpTo: data.seenUpTo });
+        }
       } else if (topic.startsWith(`${NAMESPACE}/audit_v1/`)) {
         if (data && data.eventId) this.listeners.onAuditEntry?.(data as AuditEntry);
       } else if (topic === `${NAMESPACE}/inbox/${this.currentUserId}`) {
@@ -375,6 +381,7 @@ export class ChatKingRealtime {
             else if (msg.payload) this.listeners.onHistoryMessage?.(msg.payload);
           }
           if (msg.channel === 'hreact') this.listeners.onHistoryReaction?.(msg.payload);
+          if (msg.channel === 'seen' && msg.payload?.peerId) this.listeners.onSeenCursor?.(msg.payload);
         } catch {
           // ignore
         }
@@ -534,6 +541,15 @@ export class ChatKingRealtime {
     this.publish(
       `${NAMESPACE}/hreact/${ownerUserId}/${messageId}_${fromId}`,
       { messageId, fromId, emoji },
+      true
+    );
+  }
+
+  public publishSeenCursor(targetUserId: string, seenUpTo: number) {
+    if (!this.currentUserId || !targetUserId || !seenUpTo) return;
+    this.publish(
+      `${NAMESPACE}/seen/${targetUserId}/${this.currentUserId}`,
+      { peerId: this.currentUserId, seenUpTo },
       true
     );
   }
