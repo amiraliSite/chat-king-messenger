@@ -17,6 +17,8 @@ import {
   Ban,
   Clock,
   ShieldCheck,
+  Calendar,
+  Copy,
   UserPlus,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
@@ -72,6 +74,57 @@ const replyTarget = ref<ChatMessage | null>(null);
 const scrollArea = ref<HTMLElement | null>(null);
 const activeMenuMsgId = ref<string | null>(null);
 const showWallpaperMenu = ref(false);
+const showProfileModal = ref(false);
+const avatarFullscreen = ref(false);
+const idCopied = ref(false);
+let copyTimer: number | null = null;
+
+const peerBio = computed(() => (props.peerProfile?.bio || '').trim());
+const peerJoinedText = computed(() => {
+  const ts = props.peerProfile?.createdAt;
+  if (!ts) return '';
+  try {
+    return new Intl.DateTimeFormat(props.lang === 'fa' ? 'fa-IR' : 'en-US', {
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    }).format(new Date(ts));
+  } catch {
+    return '';
+  }
+});
+const peerLastSeenText = computed(() => {
+  if (props.presence?.online) return t.value.online;
+  const ts = props.presence?.lastSeen;
+  if (!ts) return t.value.offline;
+  try {
+    const time = formatClockTime(ts, props.lang);
+    const date = new Intl.DateTimeFormat(props.lang === 'fa' ? 'fa-IR' : 'en-US', {
+      month: 'short',
+      day: 'numeric',
+    }).format(new Date(ts));
+    return `${t.value.profileLastSeenLabel}: ${date} · ${time}`;
+  } catch {
+    return t.value.offline;
+  }
+});
+
+function openPeerProfile() {
+  if (isSaved.value) return;
+  showWallpaperMenu.value = false;
+  showProfileModal.value = true;
+}
+
+async function copyPeerId() {
+  try {
+    await navigator.clipboard.writeText(`@${props.peerId}`);
+    idCopied.value = true;
+    if (copyTimer) window.clearTimeout(copyTimer);
+    copyTimer = window.setTimeout(() => { idCopied.value = false; }, 1800);
+  } catch {
+    // ignore
+  }
+}
 const quickEmojis = ['❤️', '👍', '🔥', '😂', '👑'];
 
 // Voice recorder state
@@ -86,7 +139,7 @@ let lastTypingSentAt = 0;
 
 
 
-watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; activeMenuMsgId.value = null; showWallpaperMenu.value = false; });
+watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
 
 watch(
   () => [props.peerId, props.messages.length],
@@ -122,6 +175,7 @@ function onDraftInput() {
     emit('typing', true);
   }
   if (typingDebounce) window.clearTimeout(typingDebounce);
+  if (copyTimer) window.clearTimeout(copyTimer);
   typingDebounce = window.setTimeout(() => {
     lastTypingSentAt = 0;
     emit('typing', false);
@@ -255,36 +309,44 @@ onUnmounted(() => {
           <ArrowLeft v-else class="w-5 h-5" />
         </button>
 
-        <AvatarBadge
-          :name="peerName"
-          :avatar="peerAvatar"
-          size="sm"
-          :is-saved="isSaved"
-          :show-presence="!isSaved && canChat"
-          :online="!!presence?.online"
-        />
+        <button
+          type="button"
+          @click="openPeerProfile"
+          class="flex items-center gap-2.5 min-w-0 text-start rounded-xl px-1 py-0.5 -mx-1 transition"
+          :class="!isSaved ? 'hover:bg-slate-100/80 dark:hover:bg-white/5 active:scale-[0.99] cursor-pointer' : 'cursor-default'"
+          :aria-label="!isSaved ? t.profileInfoTitle : peerName"
+        >
+          <AvatarBadge
+            :name="peerName"
+            :avatar="peerAvatar"
+            size="sm"
+            :is-saved="isSaved"
+            :show-presence="!isSaved && canChat"
+            :online="!!presence?.online"
+          />
 
-        <div class="min-w-0">
-          <p class="text-sm font-bold truncate">{{ peerName }}</p>
-          <p
-            class="text-[11px] truncate"
-            :class="isTyping && canChat ? 'accent-text font-semibold' : 'text-slate-500 dark:text-slate-400'"
-          >
-            <template v-if="isSaved">{{ t.savedSub }}</template>
-            <template v-else-if="effectiveRelation === 'pending_in'">{{ t.newRequestPreview }}</template>
-            <template v-else-if="effectiveRelation === 'pending_out'">{{ t.requestSentBadge }}</template>
-            <template v-else-if="effectiveRelation === 'blocked_by_me' || effectiveRelation === 'blocked_by_peer'">{{ t.blockedPreview }}</template>
-            <template v-else-if="isTyping && canChat">{{ t.typing }}</template>
-            <template v-else-if="canChat">
-              <span dir="ltr" class="font-latin">@{{ peerId }}</span>
-              <span class="mx-1">·</span>
-              <span>{{ presence?.online ? t.online : t.offline }}</span>
-            </template>
-            <template v-else>
-              <span dir="ltr" class="font-latin">@{{ peerId }}</span>
-            </template>
-          </p>
-        </div>
+          <div class="min-w-0">
+            <p class="text-sm font-bold truncate">{{ peerName }}</p>
+            <p
+              class="text-[11px] truncate"
+              :class="isTyping && canChat ? 'accent-text font-semibold' : 'text-slate-500 dark:text-slate-400'"
+            >
+              <template v-if="isSaved">{{ t.savedSub }}</template>
+              <template v-else-if="effectiveRelation === 'pending_in'">{{ t.newRequestPreview }}</template>
+              <template v-else-if="effectiveRelation === 'pending_out'">{{ t.requestSentBadge }}</template>
+              <template v-else-if="effectiveRelation === 'blocked_by_me' || effectiveRelation === 'blocked_by_peer'">{{ t.blockedPreview }}</template>
+              <template v-else-if="isTyping && canChat">{{ t.typing }}</template>
+              <template v-else-if="canChat">
+                <span dir="ltr" class="font-latin">@{{ peerId }}</span>
+                <span class="mx-1">·</span>
+                <span>{{ presence?.online ? t.online : t.offline }}</span>
+              </template>
+              <template v-else>
+                <span dir="ltr" class="font-latin">@{{ peerId }}</span>
+              </template>
+            </p>
+          </div>
+        </button>
       </div>
 
       <div class="flex items-center gap-1.5 shrink-0">
@@ -627,5 +689,180 @@ onUnmounted(() => {
         <Mic v-else class="w-5 h-5" />
       </button>
     </form>
+    <!-- Peer Profile & Bio Modal -->
+    <div
+      v-if="showProfileModal && !isSaved"
+      @click="showProfileModal = false"
+      class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div
+        @click.stop
+        class="w-full max-w-sm rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden"
+      >
+        <div class="flex items-center justify-between px-5 py-3.5 border-b border-slate-100 dark:border-slate-800">
+          <h3 class="text-sm font-extrabold">{{ t.profileInfoTitle }}</h3>
+          <button
+            type="button"
+            @click="showProfileModal = false"
+            class="min-w-[34px] min-h-[34px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/10"
+            :aria-label="t.close"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <div class="p-5 space-y-4">
+          <div class="flex flex-col items-center text-center">
+            <button
+              type="button"
+              @click="peerAvatar && (avatarFullscreen = true)"
+              class="rounded-full transition"
+              :class="peerAvatar ? 'cursor-zoom-in hover:opacity-95' : 'cursor-default'"
+            >
+              <AvatarBadge
+                :name="peerName"
+                :avatar="peerAvatar"
+                size="xl"
+                :show-presence="canChat"
+                :online="!!presence?.online"
+              />
+            </button>
+            <h4 class="text-lg font-extrabold mt-3 break-words max-w-full">{{ peerName }}</h4>
+            <button
+              type="button"
+              @click="copyPeerId"
+              class="mt-1 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-xs font-latin text-slate-600 dark:text-slate-300 hover:opacity-90"
+              dir="ltr"
+            >
+              <span>@{{ peerId }}</span>
+              <Check v-if="idCopied" class="w-3.5 h-3.5 text-emerald-500" />
+              <Copy v-else class="w-3.5 h-3.5 opacity-60" />
+            </button>
+            <p
+              v-if="canChat"
+              class="mt-1.5 text-[11px] font-semibold"
+              :class="presence?.online ? 'text-emerald-500' : 'text-slate-500 dark:text-slate-400'"
+            >
+              {{ peerLastSeenText }}
+            </p>
+          </div>
+
+          <!-- Bio / Biography Card -->
+          <div class="rounded-2xl bg-slate-50 dark:bg-[#0B0F17] border border-slate-200/70 dark:border-slate-800 p-3.5 space-y-1">
+            <p class="text-[11px] font-bold text-slate-500 dark:text-slate-400">{{ t.bioLabel }}</p>
+            <p
+              class="text-sm leading-relaxed whitespace-pre-wrap break-words"
+              :class="peerBio ? 'text-slate-800 dark:text-slate-100' : 'text-slate-400 italic text-xs'"
+            >
+              {{ peerBio || t.profileBioEmpty }}
+            </p>
+          </div>
+
+          <!-- Joined Date -->
+          <div
+            v-if="peerJoinedText"
+            class="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-1"
+          >
+            <Calendar class="w-4 h-4 shrink-0" />
+            <span>{{ t.profileJoinedLabel }}: {{ peerJoinedText }}</span>
+          </div>
+
+          <!-- Contextual Quick Actions -->
+          <div class="pt-1 space-y-2">
+            <template v-if="effectiveRelation === 'accepted'">
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  @click="showProfileModal = false; emit('start-call')"
+                  class="min-h-[42px] px-3 rounded-xl accent-bg text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-95"
+                >
+                  <Phone class="w-4 h-4" />
+                  <span>{{ t.voiceCall }}</span>
+                </button>
+                <button
+                  type="button"
+                  @click="showProfileModal = false; emit('reject-block')"
+                  class="min-h-[42px] px-3 rounded-xl bg-rose-500/10 text-rose-500 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-rose-500/20"
+                >
+                  <Ban class="w-4 h-4" />
+                  <span>{{ t.blockUserBtn }}</span>
+                </button>
+              </div>
+            </template>
+
+            <template v-else-if="effectiveRelation === 'pending_in'">
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  @click="showProfileModal = false; emit('accept-request')"
+                  class="min-h-[42px] px-3 rounded-xl bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Check class="w-4 h-4" />
+                  <span>{{ t.acceptRequestBtn }}</span>
+                </button>
+                <button
+                  type="button"
+                  @click="showProfileModal = false; emit('reject-block')"
+                  class="min-h-[42px] px-3 rounded-xl bg-rose-500/10 text-rose-500 text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Ban class="w-4 h-4" />
+                  <span>{{ t.rejectBlockBtn }}</span>
+                </button>
+              </div>
+            </template>
+
+            <button
+              v-else-if="effectiveRelation === 'none'"
+              type="button"
+              @click="showProfileModal = false; emit('send-request')"
+              class="w-full min-h-[42px] px-4 rounded-xl accent-bg text-xs font-bold flex items-center justify-center gap-1.5"
+            >
+              <UserPlus class="w-4 h-4" />
+              <span>{{ t.sendRequestBtn }}</span>
+            </button>
+
+            <button
+              v-else-if="effectiveRelation === 'blocked_by_me'"
+              type="button"
+              @click="showProfileModal = false; emit('unblock')"
+              class="w-full min-h-[42px] px-4 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-xs font-bold flex items-center justify-center gap-1.5"
+            >
+              <ShieldCheck class="w-4 h-4" />
+              <span>{{ t.unblockBtn }}</span>
+            </button>
+
+            <button
+              type="button"
+              @click="showProfileModal = false"
+              class="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-600 dark:text-slate-300"
+            >
+              {{ t.close }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Fullscreen Avatar Preview -->
+    <div
+      v-if="avatarFullscreen && peerAvatar"
+      @click="avatarFullscreen = false"
+      class="fixed inset-0 z-[60] bg-black/90 backdrop-blur-md flex items-center justify-center p-4"
+    >
+      <button
+        type="button"
+        @click="avatarFullscreen = false"
+        class="absolute top-4 end-4 min-w-[42px] min-h-[42px] rounded-full bg-white/10 text-white flex items-center justify-center"
+        :aria-label="t.close"
+      >
+        <X class="w-5 h-5" />
+      </button>
+      <img
+        :src="peerAvatar"
+        :alt="peerName"
+        class="max-w-full max-h-[82dvh] rounded-3xl object-contain shadow-2xl"
+        @click.stop
+      />
+    </div>
   </div>
 </template>
