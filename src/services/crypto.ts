@@ -4,6 +4,8 @@ export const RESERVED_USER_IDS = new Set([
   'root',
   'system',
   'chatking',
+  'zahraprincess',
+  'zahra_princess',
   'public',
   'global',
   'saved',

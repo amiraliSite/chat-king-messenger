@@ -90,7 +90,7 @@ function openDirectId() {
         {{
           lang === 'fa'
             ? 'هم‌اکنون کاربر دیگری در شبکه همگام‌سازی نشده یا آیدی را در بالا وارد کنید. می‌توانید برنامه را روی دو گوشی یا دو تب باز کرده و با هم چت و تماس واقعی بگیرید.'
-            : 'No other peers synced yet. Enter an @id above, or open ChatKing on a second phone/tab to test live messaging & WebRTC voice.'
+            : 'No other peers synced yet. Enter an @id above, or open Zahra Princess on a second phone/tab to test live messaging & WebRTC voice.'
         }}
       </div>
 

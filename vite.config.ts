@@ -21,8 +21,8 @@ export default defineConfig({
       ],
       manifest: {
         id: BASE,
-        name: 'ChatKing | چت کینگ',
-        short_name: 'ChatKing',
+        name: 'Zahra Princess | زهرا پرنسس',
+        short_name: 'Zahra Princess',
         description: 'پیام‌رسان موبایلی واقعی با صفحه عمومی دائمی، تماس صوتی زنده و ورود با آیدی یکتا',
         lang: 'fa',
         dir: 'rtl',

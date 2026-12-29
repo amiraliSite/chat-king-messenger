@@ -175,7 +175,7 @@ async function handleSubmit() {
     const profile: UserProfile = {
       id,
       displayName: displayName.value.trim(),
-      bio: bio.value.trim() || (props.lang === 'fa' ? 'عضو شبکه چت کینگ' : 'Member on ChatKing'),
+      bio: bio.value.trim() || (props.lang === 'fa' ? 'عضو شبکه زهرا پرنسس' : 'Member on Zahra Princess'),
       avatarDataUrl: avatarDataUrl.value,
       passwordHash: passHash,
       createdAt: now,
@@ -198,7 +198,7 @@ async function handleSubmit() {
         </div>
         <div class="flex items-baseline gap-2">
           <span class="text-lg font-extrabold tracking-tight">{{ t.brand }}</span>
-          <span class="text-xs text-slate-500 dark:text-slate-400 font-latin">· ChatKing</span>
+          <span class="text-xs text-slate-500 dark:text-slate-400 font-latin">· Zahra Princess</span>
         </div>
       </div>
 
@@ -483,7 +483,7 @@ async function handleSubmit() {
 
     <!-- Quiet Creator Footer -->
     <footer class="max-w-5xl w-full mx-auto text-center py-2 text-xs text-slate-500 dark:text-slate-500">
-      <span>ChatKing · Vue 3 + WebRTC + IndexedDB + PWA</span>
+      <span>Zahra Princess · Vue 3 + WebRTC + IndexedDB + PWA</span>
       <span class="mx-1.5">·</span>
       <a href="https://github.com/amiraliSite" target="_blank" rel="noopener noreferrer" class="hover:underline accent-text font-semibold">
         AMIR KING

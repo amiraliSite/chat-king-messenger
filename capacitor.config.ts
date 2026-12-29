@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.amiralisite.chatking',
-  appName: 'ChatKing',
+  appName: 'Zahra Princess',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

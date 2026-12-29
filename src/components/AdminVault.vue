@@ -262,7 +262,7 @@ function exportCsvReport() {
           <Lock v-else class="w-7 h-7" />
         </div>
         <h1 class="text-xl font-extrabold tracking-tight">
-          {{ strikeFlash ? 'هشدار امنیتی · دسترسی مسدود شد' : 'درگاه محرمانه مدیریت چت کینگ' }}
+          {{ strikeFlash ? 'هشدار امنیتی · دسترسی مسدود شد' : 'درگاه محرمانه مدیریت زهرا پرنسس' }}
         </h1>
         <p class="text-xs text-slate-400 leading-relaxed max-w-xs">
           {{
@@ -308,7 +308,7 @@ function exportCsvReport() {
           @click="lockAndExit"
           class="w-full min-h-[42px] rounded-xl text-xs font-semibold text-slate-400 hover:text-slate-200 transition"
         >
-          بازگشت به صفحه اصلی چت کینگ
+          بازگشت به صفحه اصلی زهرا پرنسس
         </button>
       </form>
     </div>
@@ -329,7 +329,7 @@ function exportCsvReport() {
           <ShieldCheck class="w-5 h-5" />
         </div>
         <div class="min-w-0">
-          <h1 class="text-sm sm:text-base font-extrabold truncate">مرکز کنترل محرمانه · چت کینگ</h1>
+          <h1 class="text-sm sm:text-base font-extrabold truncate">مرکز کنترل محرمانه · زهرا پرنسس</h1>
           <p class="text-[11px] text-amber-300/90 flex items-center gap-1.5 truncate">
             <Calendar class="w-3.5 h-3.5 shrink-0" />
             <span>{{ liveJalaliClock.fullDate }}</span>
