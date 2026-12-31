@@ -11,6 +11,7 @@ import type {
   RelayMode,
   RTCSignalPacket,
   UserProfile,
+  WallpaperSyncState,
 } from '../types/chat';
 
 const NAMESPACE = 'chatking_amirali_v1';
@@ -40,6 +41,7 @@ export interface RealtimeListeners {
   onSeenCursor?: (data: { peerId: string; seenUpTo: number }) => void;
   onRelationUpdate?: (packet: RelationWirePacket) => void;
   onAccountState?: (state: AccountSyncState) => void;
+  onWallpaperState?: (state: WallpaperSyncState) => void;
   onRTCSignal?: (signal: RTCSignalPacket) => void;
   onAuditEntry?: (entry: AuditEntry) => void;
   onAuditDelete?: (eventId: string) => void;
@@ -249,6 +251,7 @@ export class ChatKingRealtime {
         client.subscribe(`${NAMESPACE}/seen/${this.currentUserId}/+`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/rel/${this.currentUserId}/+`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/acct_state/${this.currentUserId}`, { qos: 1 });
+        client.subscribe(`${NAMESPACE}/acct_wp/${this.currentUserId}`, { qos: 1 });
 
         // Immediately sync own profile & live presence onto this broker so all peers match
         if (this.currentProfile) {
@@ -386,6 +389,10 @@ export class ChatKingRealtime {
         if (data && data.userId === this.currentUserId) {
           this.listeners.onAccountState?.(data as AccountSyncState);
         }
+      } else if (topic === `${NAMESPACE}/acct_wp/${this.currentUserId}`) {
+        if (data && data.userId === this.currentUserId) {
+          this.listeners.onWallpaperState?.(data as WallpaperSyncState);
+        }
       } else if (topic === `${NAMESPACE}/admin_config_v1`) {
         if (data && typeof data === 'object') this.listeners.onAdminConfig?.(data as AdminConfig);
       } else if (topic.startsWith(`${NAMESPACE}/audit_v1/`)) {
@@ -442,6 +449,9 @@ export class ChatKingRealtime {
           if (msg.channel === 'hreact') this.listeners.onHistoryReaction?.(msg.payload);
           if (msg.channel === 'seen' && msg.payload?.peerId) this.listeners.onSeenCursor?.(msg.payload);
           if (msg.channel === 'rel' && msg.payload?.fromId) this.listeners.onRelationUpdate?.(msg.payload);
+          if (msg.channel === 'acct_wp' && msg.payload?.userId === this.currentUserId) {
+            this.listeners.onWallpaperState?.(msg.payload as WallpaperSyncState);
+          }
         } catch {
           // ignore
         }
@@ -608,6 +618,50 @@ export class ChatKingRealtime {
     this.publish(`${NAMESPACE}/history/${ownerUserId}/${msg.id}`, msg, true);
   }
 
+  private publishRawWithAck(topic: string, payload: string, retain = false, timeoutMs = 2500): Promise<void> {
+    if (retain && payload.length > MAX_RETAINED_BYTES) {
+      return Promise.resolve();
+    }
+    if (this.mode === 'nextjs' && this.wsClient) {
+      this.publishRaw(topic, payload, retain);
+      return Promise.resolve();
+    }
+    const connected = this.brokers.filter((b) => b.connected && b.client?.connected);
+    if (!connected.length) {
+      this.outboxQueue.push({ topic, payload, retain });
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      let acked = 0;
+      const targetAcks = connected.some((b) => b.url.includes('hivemq')) ? 1 : connected.length;
+      for (const slot of connected) {
+        try {
+          slot.client!.publish(topic, payload, { qos: 1, retain }, (err) => {
+            if (!err) {
+              // Prioritize HiveMQ ack when present so retained chunks are durably committed
+              if (slot.url.includes('hivemq')) {
+                finish();
+                return;
+              }
+              acked++;
+              if (acked >= targetAcks) finish();
+            }
+          });
+        } catch {
+          // ignore
+        }
+      }
+    });
+  }
+
   public async publishMediaChunks(
     ownerUserIds: string[],
     msgId: string,
@@ -621,15 +675,27 @@ export class ChatKingRealtime {
       if (this.disposed) break;
       const chunk = dataUrl.slice(i * MEDIA_CHUNK_SIZE, (i + 1) * MEDIA_CHUNK_SIZE);
       const payload = JSON.stringify({ index: i, total, data: chunk });
+      const promises: Promise<void>[] = [];
       for (const ownerId of uniqueOwners) {
-        this.publishRaw(`${NAMESPACE}/mchunk/${ownerId}/${msgId}/${i}`, payload, true);
+        promises.push(this.publishRawWithAck(`${NAMESPACE}/mchunk/${ownerId}/${msgId}/${i}`, payload, true));
+      }
+      // Wait for broker ack every 2 chunks (and on final chunk) so mobile WS buffers never drop frames
+      if (i % 2 === 1 || i === total - 1) {
+        await Promise.all(promises);
+        if (i < total - 1) {
+          await new Promise((r) => window.setTimeout(r, 16));
+        }
       }
       onProgress?.(Math.round(((i + 1) / total) * 100));
-      if (i % 2 === 1 && i < total - 1) {
-        await new Promise((r) => window.setTimeout(r, 32));
-      }
     }
     return total;
+  }
+
+  public deleteMediaChunks(ownerUserId: string, msgId: string, chunkCount: number) {
+    if (!ownerUserId || !msgId || chunkCount <= 0) return;
+    for (let i = 0; i < chunkCount; i++) {
+      this.publishRaw(`${NAMESPACE}/mchunk/${ownerUserId}/${msgId}/${i}`, '', true);
+    }
   }
 
   public deleteHistoryMessage(ownerUserId: string, msgId: string, chunkCount = 0) {
@@ -667,6 +733,11 @@ export class ChatKingRealtime {
   public publishAccountState(ownerUserId: string, state: AccountSyncState) {
     if (!ownerUserId) return;
     this.publish(`${NAMESPACE}/acct_state/${ownerUserId}`, state, true);
+  }
+
+  public publishWallpaperState(ownerUserId: string, state: WallpaperSyncState) {
+    if (!ownerUserId) return;
+    this.publish(`${NAMESPACE}/acct_wp/${ownerUserId}`, state, true);
   }
 
   public sendInboxPacket(targetUserId: string, packet: InboxWirePacket) {

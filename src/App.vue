@@ -66,6 +66,7 @@ import {
   type RTCSignalPacket,
   type UserProfile,
   type UserSettings,
+  type WallpaperSyncState,
 } from './types/chat';
 
 const SETTINGS_KEY = 'ck_settings_v1';
@@ -128,6 +129,38 @@ function hideChatInstallBanner() {
 const mediaProgressMap = ref<Record<string, number>>({});
 const mediaChunkBuffers = new Map<string, { total: number; parts: string[]; received: number }>();
 const pendingReassembledMedia = new Map<string, string>();
+const activeMediaUploads = new Set<string>();
+const lastMediaReqAt = new Map<string, number>();
+const wallpaperUpdatedAt = ref(0);
+const wallpaperChunkId = ref('');
+const wallpaperChunkCount = ref(0);
+let pendingWallpaperChunkId = '';
+let wallpaperDimPublishTimer: number | null = null;
+
+function loadWallpaperMeta(userId: string): { ts: number; chunkId: string; chunkCount: number } {
+  try {
+    const raw = localStorage.getItem(`ck_wp_meta_${userId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        ts: Number(parsed?.ts) || 0,
+        chunkId: typeof parsed?.chunkId === 'string' ? parsed.chunkId : '',
+        chunkCount: Number(parsed?.chunkCount) || 0,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { ts: 0, chunkId: '', chunkCount: 0 };
+}
+
+function saveWallpaperMeta(userId: string, ts: number, chunkId = '', chunkCount = 0) {
+  try {
+    localStorage.setItem(`ck_wp_meta_${userId}`, JSON.stringify({ ts, chunkId, chunkCount }));
+  } catch {
+    // ignore
+  }
+}
 
 function compareChatMessages(a: ChatMessage, b: ChatMessage): number {
   if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
@@ -157,6 +190,18 @@ function toWireMessage(msg: ChatMessage): ChatMessage {
 }
 
 function applyReassembledMedia(msgId: string, dataUrl: string) {
+  if (msgId.startsWith('__wp_')) {
+    if (msgId === pendingWallpaperChunkId || msgId === wallpaperChunkId.value) {
+      pendingWallpaperChunkId = '';
+      chatWallpaperUrl.value = dataUrl;
+      saveWallpaperPersistent(dataUrl, currentUser.value?.id);
+      pendingReassembledMedia.delete(msgId);
+    } else {
+      pendingReassembledMedia.set(msgId, dataUrl);
+    }
+    setMediaProgress(msgId, null);
+    return;
+  }
   let found = false;
   let changed = false;
   const nextMap: Record<string, ChatMessage[]> = {};
@@ -165,7 +210,8 @@ function applyReassembledMedia(msgId: string, dataUrl: string) {
     if (idx >= 0) {
       found = true;
       const target = list[idx];
-      if (!target.mediaDataUrl || target.mediaDataUrl.length < dataUrl.length) {
+      const isDeadBlob = !!target.mediaDataUrl && target.mediaDataUrl.startsWith('blob:');
+      if (!target.mediaDataUrl || isDeadBlob || target.mediaDataUrl.length < dataUrl.length) {
         const nextList = [...list];
         nextList[idx] = { ...target, mediaDataUrl: dataUrl };
         nextMap[peerId] = nextList;
@@ -359,13 +405,15 @@ function publishMyAccountState(updatedAt = Date.now()) {
   const hasData =
     Object.keys(relationsMap.value).length > 0 ||
     pinnedChatIds.value.length > 0 ||
-    Object.keys(chatTimersMap.value).length > 0;
+    Object.keys(chatTimersMap.value).length > 0 ||
+    !!chatWallpaperUrl.value;
   if (!hasData) return;
   realtime.publishAccountState(currentUser.value.id, {
     userId: currentUser.value.id,
     relations: relationsMap.value,
     pinnedChatIds: pinnedChatIds.value,
     chatTimersMap: chatTimersMap.value,
+    wallpaperDim: settings.value.wallpaperDim ?? 35,
     updatedAt,
   });
 }
@@ -431,6 +479,13 @@ function mergeRemoteAccountState(remote: AccountSyncState) {
     chatTimersMap.value = nextTimers;
     saveChatTimersPersistent(currentUser.value.id, nextTimers);
   }
+  if (
+    typeof remote.wallpaperDim === 'number' &&
+    remote.updatedAt > wallpaperUpdatedAt.value &&
+    remote.wallpaperDim !== settings.value.wallpaperDim
+  ) {
+    settings.value = { ...settings.value, wallpaperDim: remote.wallpaperDim };
+  }
   replayPendingHistoryMsgs();
 }
 
@@ -444,13 +499,16 @@ async function pushLocalStateToOtherDevices(skipMediaIfLarge = false) {
   const myId = currentUser.value.id;
 
   publishMyAccountState(now);
+  if (chatWallpaperUrl.value || wallpaperUpdatedAt.value > 0) {
+    void publishMyWallpaper(wallpaperUpdatedAt.value || now);
+  }
   await new Promise((r) => window.setTimeout(r, 150));
 
   const entries = Object.entries(chatsMap.value);
-  const chunkJobs: Array<{ msgId: string; peerId: string; rawMedia: string }> = [];
+  const chunkJobs: Array<{ msgId: string; peerId: string; rawMedia: string; ts: number; kind: string }> = [];
   for (const [peerId, list] of entries) {
     if (!Array.isArray(list) || list.length === 0 || peerId === PUBLIC_ROOM_ID) continue;
-    const recent = list.slice(-40);
+    const recent = list.slice(-45);
     for (const m of recent) {
       if (m.expiresAt && now >= m.expiresAt) continue;
       const wireMsg = toWireMessage(m);
@@ -463,15 +521,117 @@ async function pushLocalStateToOtherDevices(skipMediaIfLarge = false) {
         m.mediaDataUrl &&
         m.mediaDataUrl.length > CHUNK_THRESHOLD_CHARS &&
         !m.mediaDataUrl.startsWith('blob:') &&
-        (!skipMediaIfLarge || m.mediaDataUrl.length <= 4_000_000)
+        (!skipMediaIfLarge || m.mediaDataUrl.length <= 14_000_000) &&
+        !activeMediaUploads.has(m.id)
       ) {
-        chunkJobs.push({ msgId: m.id, peerId, rawMedia: m.mediaDataUrl });
+        chunkJobs.push({ msgId: m.id, peerId, rawMedia: m.mediaDataUrl, ts: m.timestamp, kind: m.kind });
       }
     }
   }
-  // Gently push chunked media in background so other devices logged into same account get videos/files too
-  for (const job of chunkJobs.slice(-6)) {
-    await realtime.publishMediaChunks([myId], job.msgId, job.rawMedia);
+  // Prioritize recent videos & voice notes first, then images/files
+  chunkJobs.sort((a, b) => {
+    const prioA = a.kind === 'video' || a.kind === 'voice' ? 1 : 0;
+    const prioB = b.kind === 'video' || b.kind === 'voice' ? 1 : 0;
+    if (prioA !== prioB) return prioB - prioA;
+    return b.ts - a.ts;
+  });
+  for (const job of chunkJobs.slice(0, 10)) {
+    if (activeMediaUploads.has(job.msgId) || !currentUser.value || currentUser.value.id !== myId) continue;
+    activeMediaUploads.add(job.msgId);
+    try {
+      await realtime.publishMediaChunks([myId], job.msgId, job.rawMedia);
+    } finally {
+      activeMediaUploads.delete(job.msgId);
+    }
+  }
+}
+
+function requestMissingMedia(onlyPeerId?: string, force = false, explicitMsgIds?: string[]) {
+  if (!currentUser.value) return;
+  const myId = currentUser.value.id;
+  const now = Date.now();
+  const selfIds = new Set<string>();
+  const byPeer = new Map<string, Set<string>>();
+
+  const consider = (m: ChatMessage) => {
+    if (explicitMsgIds && !explicitMsgIds.includes(m.id)) return;
+    if (!m.chunked) return;
+    if (m.mediaDataUrl && !m.mediaDataUrl.startsWith('blob:')) return;
+    if (m.kind !== 'video' && m.kind !== 'voice' && m.kind !== 'image' && m.kind !== 'file') return;
+    const last = lastMediaReqAt.get(m.id) || 0;
+    if (!force && now - last < 15_000) return;
+    lastMediaReqAt.set(m.id, now);
+    selfIds.add(m.id);
+    if (m.fromId && m.fromId !== myId && canCommunicateWith(m.fromId)) {
+      if (!byPeer.has(m.fromId)) byPeer.set(m.fromId, new Set());
+      byPeer.get(m.fromId)!.add(m.id);
+    }
+  };
+
+  if (onlyPeerId && chatsMap.value[onlyPeerId]) {
+    for (const m of chatsMap.value[onlyPeerId]) consider(m);
+  } else {
+    for (const [pid, list] of Object.entries(chatsMap.value)) {
+      if (pid === PUBLIC_ROOM_ID || !Array.isArray(list)) continue;
+      for (const m of list.slice(-30)) consider(m);
+    }
+  }
+
+  if (selfIds.size > 0) {
+    realtime.sendInboxPacket(myId, {
+      type: 'media_req',
+      deviceId: MY_DEVICE_ID,
+      requesterId: myId,
+      msgIds: Array.from(selfIds).slice(0, 12),
+    });
+  }
+  for (const [peerId, ids] of byPeer.entries()) {
+    realtime.sendInboxPacket(peerId, {
+      type: 'media_req',
+      deviceId: MY_DEVICE_ID,
+      requesterId: myId,
+      msgIds: Array.from(ids).slice(0, 10),
+    });
+  }
+}
+
+async function fulfillMediaRequest(msgIds: string[], requesterId?: string) {
+  if (!currentUser.value || !Array.isArray(msgIds) || msgIds.length === 0) return;
+  const myId = currentUser.value.id;
+  const idSet = new Set(msgIds);
+  const targetOwners = requesterId && requesterId !== myId ? [myId, requesterId] : [myId];
+
+  const found: ChatMessage[] = [];
+  for (const [pid, list] of Object.entries(chatsMap.value)) {
+    if (pid === PUBLIC_ROOM_ID || !Array.isArray(list)) continue;
+    for (const m of list) {
+      if (idSet.has(m.id) && m.mediaDataUrl && !m.mediaDataUrl.startsWith('blob:')) {
+        found.push(m);
+        idSet.delete(m.id);
+      }
+    }
+  }
+  for (const m of found) {
+    if (!currentUser.value || currentUser.value.id !== myId) return;
+    if (m.mediaDataUrl!.length <= CHUNK_THRESHOLD_CHARS) {
+      const wire = { ...m, senderAvatar: undefined };
+      for (const owner of targetOwners) {
+        realtime.publishHistoryMessage(owner, wire);
+        realtime.sendInboxPacket(owner, { type: 'message', message: wire });
+      }
+      continue;
+    }
+    if (activeMediaUploads.has(m.id)) continue;
+    activeMediaUploads.add(m.id);
+    setMediaProgress(m.id, 1);
+    try {
+      await realtime.publishMediaChunks(targetOwners, m.id, m.mediaDataUrl!, (pct) => {
+        setMediaProgress(m.id, pct);
+      });
+    } finally {
+      activeMediaUploads.delete(m.id);
+      setMediaProgress(m.id, null);
+    }
   }
 }
 
@@ -667,15 +827,100 @@ function markConversationSeen(peerId: string) {
   }
 }
 
+async function publishMyWallpaper(updatedAt = wallpaperUpdatedAt.value || Date.now()) {
+  if (!currentUser.value) return;
+  const myId = currentUser.value.id;
+  const dataUrl = chatWallpaperUrl.value || '';
+  const dim = settings.value.wallpaperDim ?? 35;
+  const isChunked = dataUrl.length > CHUNK_THRESHOLD_CHARS && !dataUrl.startsWith('blob:');
+  if (isChunked) {
+    const chunkId = `__wp_${updatedAt}`;
+    const chunkCount = Math.ceil(dataUrl.length / MEDIA_CHUNK_SIZE);
+    wallpaperChunkId.value = chunkId;
+    wallpaperChunkCount.value = chunkCount;
+    saveWallpaperMeta(myId, updatedAt, chunkId, chunkCount);
+    realtime.publishWallpaperState(myId, {
+      userId: myId,
+      dataUrl: '',
+      dim,
+      updatedAt,
+      chunked: true,
+      chunkId,
+      chunkCount,
+    });
+    if (!activeMediaUploads.has(chunkId)) {
+      activeMediaUploads.add(chunkId);
+      try {
+        await realtime.publishMediaChunks([myId], chunkId, dataUrl);
+      } finally {
+        activeMediaUploads.delete(chunkId);
+      }
+    }
+  } else {
+    wallpaperChunkId.value = '';
+    wallpaperChunkCount.value = 0;
+    saveWallpaperMeta(myId, updatedAt, '', 0);
+    realtime.publishWallpaperState(myId, {
+      userId: myId,
+      dataUrl,
+      dim,
+      updatedAt,
+    });
+  }
+}
+
 function handleUpdateWallpaper(dataUrl: string) {
+  const prevChunkId = wallpaperChunkId.value;
+  const prevChunkCount = wallpaperChunkCount.value;
+  const ts = Date.now();
   chatWallpaperUrl.value = dataUrl;
-  saveWallpaperPersistent(dataUrl);
+  wallpaperUpdatedAt.value = ts;
+  pendingWallpaperChunkId = '';
+  saveWallpaperPersistent(dataUrl, currentUser.value?.id);
+  if (currentUser.value) {
+    if (prevChunkId && prevChunkCount > 0) {
+      realtime.deleteMediaChunks(currentUser.value.id, prevChunkId, prevChunkCount);
+    }
+    void publishMyWallpaper(ts);
+  }
+}
+
+function applyRemoteWallpaperState(incoming: WallpaperSyncState) {
+  if (!currentUser.value || !incoming || incoming.userId !== currentUser.value.id) return;
+  if (incoming.updatedAt < wallpaperUpdatedAt.value) return;
+  wallpaperUpdatedAt.value = incoming.updatedAt;
+  if (typeof incoming.dim === 'number' && incoming.dim !== settings.value.wallpaperDim) {
+    settings.value = { ...settings.value, wallpaperDim: incoming.dim };
+  }
+  if (incoming.chunked && incoming.chunkId) {
+    wallpaperChunkId.value = incoming.chunkId;
+    wallpaperChunkCount.value = incoming.chunkCount || 0;
+    saveWallpaperMeta(currentUser.value.id, incoming.updatedAt, incoming.chunkId, incoming.chunkCount || 0);
+    const cached = pendingReassembledMedia.get(incoming.chunkId);
+    if (cached) {
+      pendingReassembledMedia.delete(incoming.chunkId);
+      pendingWallpaperChunkId = '';
+      chatWallpaperUrl.value = cached;
+      saveWallpaperPersistent(cached, currentUser.value.id);
+    } else {
+      pendingWallpaperChunkId = incoming.chunkId;
+    }
+    return;
+  }
+  pendingWallpaperChunkId = '';
+  wallpaperChunkId.value = '';
+  wallpaperChunkCount.value = 0;
+  const nextUrl = incoming.dataUrl || '';
+  chatWallpaperUrl.value = nextUrl;
+  saveWallpaperPersistent(nextUrl, currentUser.value.id);
+  saveWallpaperMeta(currentUser.value.id, incoming.updatedAt, '', 0);
 }
 
 function handleForegroundVisibility() {
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
   if (activeTab.value === 'chats' && activePeerId.value && activePeerId.value !== PUBLIC_ROOM_ID) {
     markConversationSeen(activePeerId.value);
+    requestMissingMedia(activePeerId.value);
   }
 }
 
@@ -864,7 +1109,7 @@ async function checkSecretRoute() {
 }
 
 async function loadAccountData(userId: string) {
-  const [savedChats, savedUnread, savedCalls, savedPub, savedRels, savedPins, savedTimers] = await Promise.all([
+  const [savedChats, savedUnread, savedCalls, savedPub, savedRels, savedPins, savedTimers, savedWp] = await Promise.all([
     loadChatsPersistent(userId),
     loadUnreadPersistent(userId),
     loadCallsPersistent(userId),
@@ -872,10 +1117,18 @@ async function loadAccountData(userId: string) {
     loadRelationshipsPersistent(userId),
     loadPinnedChatsPersistent(userId),
     loadChatTimersPersistent(userId),
+    loadWallpaperPersistent(userId),
   ]);
   relationsMap.value = savedRels;
   pinnedChatIds.value = savedPins;
   chatTimersMap.value = savedTimers;
+  const wpMeta = loadWallpaperMeta(userId);
+  if (wallpaperUpdatedAt.value === 0 || wpMeta.ts >= wallpaperUpdatedAt.value) {
+    chatWallpaperUrl.value = savedWp || '';
+    wallpaperUpdatedAt.value = wpMeta.ts;
+    wallpaperChunkId.value = wpMeta.chunkId;
+    wallpaperChunkCount.value = wpMeta.chunkCount;
+  }
 
   const mergedChats: Record<string, ChatMessage[]> = {};
   for (const [pid, list] of Object.entries(savedChats)) {
@@ -1096,9 +1349,11 @@ function setupRealtime(userId: string) {
         window.setTimeout(() => {
           if (currentUser.value?.id !== myId) return;
           replayPendingHistoryMsgs();
+          requestMissingMedia();
           if (didInitialBackfillForUser !== myId) {
             didInitialBackfillForUser = myId;
             const hasLocalData =
+              !!chatWallpaperUrl.value ||
               Object.keys(relationsMap.value).length > 0 ||
               Object.values(chatsMap.value).some((list) => Array.isArray(list) && list.length > 0);
             if (hasLocalData) {
@@ -1248,10 +1503,21 @@ function setupRealtime(userId: string) {
       if (!chunk || !chunk.msgId || chunk.total <= 0) return;
       // Ignore chunks if this device already holds the complete media
       if (pendingReassembledMedia.has(chunk.msgId)) return;
-      for (const list of Object.values(chatsMap.value)) {
-        const existing = list.find((m) => m.id === chunk.msgId);
-        if (existing && existing.mediaDataUrl && existing.mediaDataUrl.length > CHUNK_THRESHOLD_CHARS / 2) {
+      if (chunk.msgId.startsWith('__wp_')) {
+        if (chunk.msgId === wallpaperChunkId.value && chatWallpaperUrl.value && !pendingWallpaperChunkId) {
           return;
+        }
+      } else {
+        for (const list of Object.values(chatsMap.value)) {
+          const existing = list.find((m) => m.id === chunk.msgId);
+          if (
+            existing &&
+            existing.mediaDataUrl &&
+            !existing.mediaDataUrl.startsWith('blob:') &&
+            existing.mediaDataUrl.length > CHUNK_THRESHOLD_CHARS / 2
+          ) {
+            return;
+          }
         }
       }
       let buf = mediaChunkBuffers.get(chunk.msgId);
@@ -1303,11 +1569,20 @@ function setupRealtime(userId: string) {
     onAccountState(state) {
       mergeRemoteAccountState(state);
     },
+    onWallpaperState(state) {
+      applyRemoteWallpaperState(state);
+    },
     onInboxPacket(packet) {
       if (!currentUser.value) return;
       if (packet.type === 'sync_ping') {
         if (packet.deviceId && packet.deviceId !== MY_DEVICE_ID) {
           void pushLocalStateToOtherDevices();
+        }
+        return;
+      }
+      if (packet.type === 'media_req') {
+        if (packet.deviceId && packet.deviceId !== MY_DEVICE_ID) {
+          void fulfillMediaRequest(packet.msgIds, packet.requesterId);
         }
         return;
       }
@@ -1447,9 +1722,20 @@ function handleUpdateSettings(updated: UserSettings) {
   const relayChanged =
     updated.relayMode !== settings.value.relayMode ||
     updated.customServerUrl !== settings.value.customServerUrl;
+  const dimChanged = (updated.wallpaperDim ?? 35) !== (settings.value.wallpaperDim ?? 35);
   settings.value = updated;
   if (relayChanged && currentUser.value) {
     setupRealtime(currentUser.value.id);
+  }
+  if (dimChanged && currentUser.value) {
+    if (wallpaperDimPublishTimer) window.clearTimeout(wallpaperDimPublishTimer);
+    wallpaperDimPublishTimer = window.setTimeout(() => {
+      wallpaperDimPublishTimer = null;
+      const ts = Date.now();
+      wallpaperUpdatedAt.value = ts;
+      void publishMyWallpaper(ts);
+      publishMyAccountState(ts);
+    }, 300);
   }
 }
 
@@ -1464,10 +1750,21 @@ function handleLogout() {
   relationsMap.value = {};
   pinnedChatIds.value = [];
   chatTimersMap.value = {};
+  chatWallpaperUrl.value = '';
+  wallpaperUpdatedAt.value = 0;
+  wallpaperChunkId.value = '';
+  wallpaperChunkCount.value = 0;
+  pendingWallpaperChunkId = '';
   mediaProgressMap.value = {};
   mediaChunkBuffers.clear();
   pendingReassembledMedia.clear();
   pendingHistoryMsgs.clear();
+  activeMediaUploads.clear();
+  lastMediaReqAt.clear();
+  if (wallpaperDimPublishTimer) {
+    window.clearTimeout(wallpaperDimPublishTimer);
+    wallpaperDimPublishTimer = null;
+  }
   didInitialBackfillForUser = '';
   lastSyncPushAt = 0;
   setupRealtime('');
@@ -1567,6 +1864,7 @@ function openChatWithPeer(peerId: string) {
   activePeerId.value = peerId;
   activeTab.value = 'chats';
   markConversationSeen(peerId);
+  requestMissingMedia(peerId);
 }
 
 function sendChatMessage(
@@ -1665,12 +1963,14 @@ function sendChatMessage(
 
   if (shouldChunk) {
     const owners = isSelf ? [currentUser.value.id] : [currentUser.value.id, peerId];
+    activeMediaUploads.add(msg.id);
     setMediaProgress(msg.id, 1);
     realtime
       .publishMediaChunks(owners, msg.id, rawMedia, (pct) => {
         setMediaProgress(msg.id, pct);
       })
       .finally(() => {
+        activeMediaUploads.delete(msg.id);
         setMediaProgress(msg.id, null);
       });
   }
@@ -2181,7 +2481,9 @@ onMounted(async () => {
     loadAdminConfigPersistent(),
   ]);
   if (persistedAdminCfg) applyRemoteAdminConfig(persistedAdminCfg);
-  if (persistedWallpaper) chatWallpaperUrl.value = persistedWallpaper;
+  if (persistedWallpaper && !chatWallpaperUrl.value && wallpaperUpdatedAt.value === 0) {
+    chatWallpaperUrl.value = persistedWallpaper;
+  }
   directory.value = { ...persistedProfiles, ...directory.value };
   if (persistedPublic.length > 0) publicMessages.value = persistedPublic;
   if (persistedAudit.length > 0) {
@@ -2221,6 +2523,7 @@ onUnmounted(() => {
   if (presenceTickTimer) window.clearInterval(presenceTickTimer);
   if (expiryTimer) window.clearInterval(expiryTimer);
   if (callDurationTimer) window.clearInterval(callDurationTimer);
+  if (wallpaperDimPublishTimer) window.clearTimeout(wallpaperDimPublishTimer);
   for (const timer of Object.values(dmTypingTimers)) {
     window.clearTimeout(timer);
   }
@@ -2543,6 +2846,7 @@ onUnmounted(() => {
               @accept-request="activePeerId && acceptChatRequest(activePeerId)"
               @reject-block="activePeerId && rejectAndBlockUser(activePeerId)"
               @unblock="activePeerId && unblockUser(activePeerId)"
+              @retry-media="(msgId) => requestMissingMedia(activePeerId || undefined, true, [msgId])"
             />
             <div v-else class="flex-1 flex flex-col items-center justify-center p-8 text-center">
               <div class="w-16 h-16 rounded-2xl accent-soft-bg accent-text flex items-center justify-center mb-4">

@@ -128,7 +128,7 @@ async function onWallpaperPick(event: Event) {
   const file = input.files?.[0];
   if (!file) return;
   try {
-    const compressed = await compressImageFile(file, 960, 0.72, false);
+    const compressed = await compressImageFile(file, 800, 0.65, false);
     emit('update-wallpaper', compressed);
     showToast(t.value.savedToast);
   } catch {

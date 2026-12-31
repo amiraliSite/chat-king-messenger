@@ -194,6 +194,12 @@ export type InboxWirePacket =
       type: 'sync_ping';
       deviceId: string;
       timestamp: number;
+    }
+  | {
+      type: 'media_req';
+      deviceId: string;
+      requesterId?: string;
+      msgIds: string[];
     };
 
 export interface AccountSyncState {
@@ -201,7 +207,18 @@ export interface AccountSyncState {
   relations: Record<string, RelationRecord>;
   pinnedChatIds: string[];
   chatTimersMap: Record<string, number>;
+  wallpaperDim?: number;
   updatedAt: number;
+}
+
+export interface WallpaperSyncState {
+  userId: string;
+  dataUrl: string;
+  dim: number;
+  updatedAt: number;
+  chunked?: boolean;
+  chunkId?: string;
+  chunkCount?: number;
 }
 
 export const SYSTEM_USER_ID = '__system__';

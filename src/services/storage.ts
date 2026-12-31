@@ -260,14 +260,22 @@ export async function saveAuditPersistent(entries: AuditEntry[]): Promise<void> 
   }
 }
 
-export async function loadWallpaperPersistent(): Promise<string> {
+export async function loadWallpaperPersistent(userId?: string): Promise<string> {
+  if (userId) {
+    const scoped = await kvGet<string>(`chat_wallpaper_${userId}`);
+    if (typeof scoped === 'string') return scoped;
+  }
   const saved = await kvGet<string>('chat_wallpaper_v1');
   if (typeof saved === 'string') return saved;
   return '';
 }
 
-export async function saveWallpaperPersistent(dataUrl: string): Promise<void> {
-  await kvSet('chat_wallpaper_v1', dataUrl || '');
+export async function saveWallpaperPersistent(dataUrl: string, userId?: string): Promise<void> {
+  const clean = dataUrl || '';
+  if (userId) {
+    await kvSet(`chat_wallpaper_${userId}`, clean);
+  }
+  await kvSet('chat_wallpaper_v1', clean);
 }
 
 export async function loadRelationshipsPersistent(

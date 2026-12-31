@@ -87,10 +87,20 @@ const emit = defineEmits<{
   (e: 'accept-request'): void;
   (e: 'reject-block'): void;
   (e: 'unblock'): void;
+  (e: 'retry-media', messageId: string): void;
 }>();
 
 
 const mediaError = ref('');
+const mediaPlaybackErrors = ref<Record<string, boolean>>({});
+
+function onMediaPlaybackError(msgId: string) {
+  mediaPlaybackErrors.value = { ...mediaPlaybackErrors.value, [msgId]: true };
+}
+
+function isDeadBlobMedia(msg: ChatMessage): boolean {
+  return !!msg.mediaDataUrl && msg.mediaDataUrl.startsWith('blob:');
+}
 
 function formatMaxMb(): string {
   const mb = Math.round(MAX_SYNC_MEDIA_BYTES / (1024 * 1024));
@@ -111,7 +121,7 @@ function isMediaDownloading(msg: ChatMessage): boolean {
   return (
     (msg.kind === 'video' || msg.kind === 'file' || msg.kind === 'image' || msg.kind === 'voice') &&
     !!msg.chunked &&
-    !msg.mediaDataUrl
+    (!msg.mediaDataUrl || msg.mediaDataUrl.startsWith('blob:'))
   );
 }
 
@@ -454,12 +464,14 @@ async function handleMediaPick(e: Event) {
       return;
     }
     try {
-      const mediaUrl = await new Promise<string>((resolve, reject) => {
+      const rawUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as string);
+        reader.onload = () => resolve(String(reader.result || ''));
         reader.onerror = () => reject(new Error('read_failed'));
         reader.readAsDataURL(file);
       });
+      // Normalize data URL MIME (strip ;codecs=... before ;base64 for mobile Safari/Chrome compatibility)
+      const mediaUrl = rawUrl.replace(/^(data:[^;,]+);[^,]*;base64,/, '$1;base64,');
       emit('send-video', mediaUrl, draftText.value.trim());
       draftText.value = '';
     } catch {
@@ -508,7 +520,7 @@ async function handleWallpaperPick(event: Event) {
   const file = input.files?.[0];
   if (!file) return;
   try {
-    const compressed = await compressImageFile(file, 960, 0.72, false);
+    const compressed = await compressImageFile(file, 800, 0.65, false);
     emit('update-wallpaper', compressed);
     showWallpaperMenu.value = false;
   } catch {
@@ -546,11 +558,14 @@ async function toggleRecording() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     recordChunks = [];
     recordSec.value = 0;
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : MediaRecorder.isTypeSupported('audio/mp4')
-        ? 'audio/mp4'
-        : '';
+    // Prefer audio/mp4 when supported (plays natively on both iOS Safari and Android Chrome)
+    const mimeType = MediaRecorder.isTypeSupported('audio/mp4')
+      ? 'audio/mp4'
+      : MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : '';
     mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
     mediaRecorder.ondataavailable = (ev) => {
       if (ev.data.size > 0) recordChunks.push(ev.data);
@@ -570,10 +585,17 @@ async function toggleRecording() {
         recordChunks = [];
         return;
       }
-      const blob = new Blob(recordChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
+      // Strip ;codecs=... before building Blob so data URLs stay clean (data:audio/webm;base64,...)
+      const rawMime = mediaRecorder?.mimeType || mimeType || 'audio/webm';
+      const baseMime = rawMime.split(';')[0].trim() || 'audio/webm';
+      const blob = new Blob(recordChunks, { type: baseMime });
       const reader = new FileReader();
       reader.onload = () => {
-        emit('send-voice', String(reader.result), duration);
+        const rawUrl = String(reader.result || '');
+        const cleanUrl = rawUrl.replace(/^(data:[^;,]+);[^,]*;base64,/, '$1;base64,');
+        if (cleanUrl.startsWith('data:')) {
+          emit('send-voice', cleanUrl, duration);
+        }
       };
       reader.readAsDataURL(blob);
     };
@@ -869,6 +891,21 @@ onUnmounted(() => {
                 :style="{ width: `${Math.max(4, getMediaProgress(msg.id) ?? 0)}%` }"
               />
             </div>
+            <button
+              type="button"
+              @click.stop="emit('retry-media', msg.id)"
+              class="w-full py-1.5 rounded-lg bg-black/15 dark:bg-white/15 text-[11px] font-bold hover:opacity-90 transition"
+            >
+              {{ lang === 'fa' ? 'دریافت مجدد' : 'Retry download' }}
+            </button>
+          </div>
+
+          <!-- Legacy expired blob media notice -->
+          <div
+            v-else-if="isDeadBlobMedia(msg) && (msg.kind === 'video' || msg.kind === 'voice' || msg.kind === 'image' || msg.kind === 'file')"
+            class="mb-1.5 px-3 py-2 rounded-xl bg-black/10 dark:bg-white/10 text-[11px] opacity-85"
+          >
+            {{ lang === 'fa' ? 'این فایل از نسخه قبلی است و روی این دستگاه در دسترس نیست.' : 'This legacy media file is unavailable on this device.' }}
           </div>
 
           <!-- File attachment -->
@@ -922,35 +959,68 @@ onUnmounted(() => {
 
           <!-- Image attachment -->
           <img
-            v-if="msg.kind === 'image' && msg.mediaDataUrl"
+            v-if="msg.kind === 'image' && msg.mediaDataUrl && !isDeadBlobMedia(msg)"
             :src="msg.mediaDataUrl"
             alt="Chat photo"
             class="rounded-xl max-h-64 max-w-full w-auto object-cover mb-1.5"
           />
           <!-- Video attachment -->
-          <video
-            v-if="msg.kind === 'video' && msg.mediaDataUrl"
-            :src="msg.mediaDataUrl"
-            controls
-            playsinline
-            class="rounded-xl max-h-72 w-full max-w-full object-cover mb-1.5 bg-black"
-          />
+          <template v-if="msg.kind === 'video' && msg.mediaDataUrl && !isDeadBlobMedia(msg)">
+            <div
+              v-if="mediaPlaybackErrors[msg.id]"
+              class="mb-1.5 px-3 py-2 rounded-xl bg-black/10 dark:bg-white/10 text-[11px] space-y-1.5"
+            >
+              <p>{{ lang === 'fa' ? 'پخش این ویدیو در این مرورگر پشتیبانی نمی‌شود.' : 'This video format cannot play in this browser.' }}</p>
+              <a :href="msg.mediaDataUrl" :download="msg.fileName || 'video.mp4'" class="inline-flex items-center gap-1 underline font-bold">
+                <Download class="w-3.5 h-3.5" />
+                <span>{{ lang === 'fa' ? 'دانلود ویدیو' : 'Download video' }}</span>
+              </a>
+            </div>
+            <video
+              v-else
+              :src="msg.mediaDataUrl"
+              controls
+              playsinline
+              preload="metadata"
+              @error="onMediaPlaybackError(msg.id)"
+              class="rounded-xl max-h-72 w-full max-w-full object-cover mb-1.5 bg-black"
+            />
+          </template>
 
           <!-- Voice attachment with 1x / 1.5x / 2x speed control -->
-          <div v-if="msg.kind === 'voice' && msg.mediaDataUrl" class="flex items-center gap-1.5 py-1 min-w-0 w-full max-w-[260px]">
-            <audio :ref="(el) => setAudioEl(msg.id, el)" :src="msg.mediaDataUrl" controls class="h-8 flex-1 min-w-0 max-w-[190px]" />
-            <button
-              type="button"
-              @click.stop="cycleVoiceSpeed(msg.id)"
-              class="min-w-[32px] h-7 px-1 rounded-lg bg-black/15 dark:bg-white/15 text-[10px] font-mono-num font-bold shrink-0 hover:opacity-90"
-              aria-label="Playback speed"
+          <template v-if="msg.kind === 'voice' && msg.mediaDataUrl && !isDeadBlobMedia(msg)">
+            <div
+              v-if="mediaPlaybackErrors[msg.id]"
+              class="mb-1.5 px-3 py-2 rounded-xl bg-black/10 dark:bg-white/10 text-[11px] space-y-1"
             >
-              {{ voiceSpeeds[msg.id] || 1 }}x
-            </button>
-            <span v-if="msg.voiceDurationSec" class="text-[10px] font-mono-num opacity-80 shrink-0">
-              {{ formatDuration(msg.voiceDurationSec) }}
-            </span>
-          </div>
+              <p>{{ lang === 'fa' ? 'فرمت این ویس در این مرورگر قابل پخش نیست.' : 'Voice format unsupported here.' }}</p>
+              <a :href="msg.mediaDataUrl" :download="msg.fileName || 'voice.m4a'" class="inline-flex items-center gap-1 underline font-bold">
+                <Download class="w-3.5 h-3.5" />
+                <span>{{ lang === 'fa' ? 'دانلود ویس' : 'Download voice' }}</span>
+              </a>
+            </div>
+            <div v-else class="flex items-center gap-1.5 py-1 min-w-0 w-full max-w-[260px]">
+              <audio
+                :ref="(el) => setAudioEl(msg.id, el)"
+                :src="msg.mediaDataUrl"
+                controls
+                preload="metadata"
+                @error="onMediaPlaybackError(msg.id)"
+                class="h-8 flex-1 min-w-0 max-w-[190px]"
+              />
+              <button
+                type="button"
+                @click.stop="cycleVoiceSpeed(msg.id)"
+                class="min-w-[32px] h-7 px-1 rounded-lg bg-black/15 dark:bg-white/15 text-[10px] font-mono-num font-bold shrink-0 hover:opacity-90"
+                aria-label="Playback speed"
+              >
+                {{ voiceSpeeds[msg.id] || 1 }}x
+              </button>
+              <span v-if="msg.voiceDurationSec" class="text-[10px] font-mono-num opacity-80 shrink-0">
+                {{ formatDuration(msg.voiceDurationSec) }}
+              </span>
+            </div>
+          </template>
 
           <!-- Sender chunked upload progress indicator -->
           <div
