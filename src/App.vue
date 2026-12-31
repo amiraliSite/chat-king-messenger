@@ -13,7 +13,7 @@ import VoiceCallOverlay from './components/VoiceCallOverlay.vue';
 import { usePWAInstall } from './composables/usePWAInstall';
 import { hashPassword, playUiTone } from './services/crypto';
 import { COPY } from './services/i18n';
-import { CHUNK_THRESHOLD_CHARS, MEDIA_CHUNK_SIZE, ChatKingRealtime } from './services/realtime';
+import { CHUNK_THRESHOLD_CHARS, DIRECT_MAX_BYTES, MEDIA_CHUNK_SIZE, ChatKingRealtime } from './services/realtime';
 import {
   detectDeviceSummary,
   ejectToPublicRoot,
@@ -21,6 +21,7 @@ import {
   isVaultLockedOut,
 } from './services/security';
 import {
+  deleteMediaBlobPersistent,
   deleteProfilePersistent,
   loadAdminConfigPersistent,
   loadAllProfilesPersistent,
@@ -28,6 +29,7 @@ import {
   loadCallsPersistent,
   loadChatTimersPersistent,
   loadChatsPersistent,
+  loadMediaBlobPersistent,
   loadPinnedChatsPersistent,
   loadPublicMessagesPersistent,
   loadRelationshipsPersistent,
@@ -38,6 +40,7 @@ import {
   saveCallsPersistent,
   saveChatTimersPersistent,
   saveChatsPersistent,
+  saveMediaBlobPersistent,
   saveProfilePersistent,
   savePinnedChatsPersistent,
   savePublicMessagesPersistent,
@@ -1049,7 +1052,7 @@ function markDeletedForMe(userId: string, msgId: string) {
   }
 }
 
-function revokeP2PUrl(msgId: string) {
+function revokeP2PUrl(msgId: string, purgeBlob = true) {
   const url = p2pMediaUrls.value[msgId];
   if (url) {
     try { URL.revokeObjectURL(url); } catch {}
@@ -1058,9 +1061,108 @@ function revokeP2PUrl(msgId: string) {
     p2pMediaUrls.value = next;
   }
   localP2PFiles.delete(msgId);
+  if (purgeBlob) {
+    void deleteMediaBlobPersistent(msgId);
+  }
 }
 
-p2pEngine.getLocalFile = (msgId) => localP2PFiles.get(msgId);
+const autoDirectAttemptAt = new Map<string, number>();
+
+function isDirectOnlyMessage(msg: ChatMessage): boolean {
+  return !!msg.p2p && !msg.cloudUrl && (!!msg.directOnly || (msg.fileBytes || 0) <= DIRECT_MAX_BYTES);
+}
+
+async function hydrateSavedP2PBlobs(onlyPeerId?: string) {
+  const peers = onlyPeerId ? [onlyPeerId] : Object.keys(chatsMap.value);
+  for (const pid of peers) {
+    if (pid === PUBLIC_ROOM_ID) continue;
+    const list = chatsMap.value[pid] || [];
+    for (const m of list.slice(-60)) {
+      if (!m.p2p || m.cloudUrl || p2pMediaUrls.value[m.id]) continue;
+      const stored = await loadMediaBlobPersistent(m.id);
+      if (stored && !p2pMediaUrls.value[m.id]) {
+        const url = URL.createObjectURL(stored.blob);
+        p2pMediaUrls.value = { ...p2pMediaUrls.value, [m.id]: url };
+      }
+    }
+  }
+}
+
+async function autoRequestDirectFile(msg: ChatMessage) {
+  if (!currentUser.value || !isDirectOnlyMessage(msg)) return;
+  const myId = currentUser.value.id;
+  // Sender device already owns the file; other devices on same account or peer should receive it
+  if (msg.fromId === myId && (!msg.senderDeviceId || msg.senderDeviceId === MY_DEVICE_ID)) return;
+  if (p2pMediaUrls.value[msg.id] || p2pSavedToDisk.value[msg.id]) return;
+  if (p2pEngine.isTransferActive(msg.id)) return;
+
+  // Check IndexedDB first in case it's already saved locally from a previous session
+  const stored = await loadMediaBlobPersistent(msg.id);
+  if (stored) {
+    if (!p2pMediaUrls.value[msg.id]) {
+      const url = URL.createObjectURL(stored.blob);
+      p2pMediaUrls.value = { ...p2pMediaUrls.value, [msg.id]: url };
+    }
+    return;
+  }
+
+  // Only attempt WebRTC when sender is online (or same-account self-sync)
+  const senderOnline = msg.fromId === myId || !!presenceMap.value[msg.fromId]?.online;
+  if (!senderOnline) return;
+
+  const now = Date.now();
+  const lastTry = autoDirectAttemptAt.get(msg.id) || 0;
+  if (now - lastTry < 15_000) return;
+  autoDirectAttemptAt.set(msg.id, now);
+
+  requestP2PFile(msg);
+}
+
+function autoRequestPendingDirectFiles(onlyPeerId?: string) {
+  if (!currentUser.value) return;
+  const peers = onlyPeerId ? [onlyPeerId] : Object.keys(chatsMap.value);
+  for (const pid of peers) {
+    if (pid === PUBLIC_ROOM_ID) continue;
+    const list = chatsMap.value[pid] || [];
+    for (const m of list.slice(-25)) {
+      if (isDirectOnlyMessage(m)) {
+        void autoRequestDirectFile(m);
+      }
+    }
+  }
+}
+
+function notifyPeerDirectFilesReady(peerId: string) {
+  if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID) return;
+  const myId = currentUser.value.id;
+  const list = chatsMap.value[peerId] || [];
+  const pendingIds = list
+    .slice(-20)
+    .filter((m) => m.fromId === myId && isDirectOnlyMessage(m))
+    .map((m) => m.id);
+  if (pendingIds.length > 0) {
+    realtime.sendInboxPacket(peerId, {
+      type: 'direct_ready',
+      fromId: myId,
+      deviceId: MY_DEVICE_ID,
+      msgIds: pendingIds,
+    });
+  }
+}
+
+p2pEngine.getLocalFile = async (msgId) => {
+  const cached = localP2PFiles.get(msgId);
+  if (cached) {
+    return {
+      blob: cached,
+      name: cached.name || 'file',
+      mime: cached.type || 'application/octet-stream',
+    };
+  }
+  const stored = await loadMediaBlobPersistent(msgId);
+  if (stored) return stored;
+  return undefined;
+};
 p2pEngine.onSignal = (targetUserId, packet) => {
   realtime.sendRTCSignal(targetUserId, packet);
 };
@@ -1073,6 +1175,10 @@ p2pEngine.onFileReceived = (msgId, blob, fileName, savedToDisk) => {
     return;
   }
   if (!blob) return;
+  void saveMediaBlobPersistent(msgId, blob, {
+    name: fileName || 'file',
+    mime: blob.type || 'application/octet-stream',
+  });
   const oldUrl = p2pMediaUrls.value[msgId];
   if (oldUrl) {
     try { URL.revokeObjectURL(oldUrl); } catch {}
@@ -1195,9 +1301,14 @@ function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
   const msgId = `msg_${sendTs}_${Math.random().toString(36).slice(2, 7)}`;
 
   localP2PFiles.set(msgId, file);
+  void saveMediaBlobPersistent(msgId, file, {
+    name: file.name,
+    mime: file.type || 'application/octet-stream',
+  });
   const previewUrl = URL.createObjectURL(file);
   p2pMediaUrls.value = { ...p2pMediaUrls.value, [msgId]: previewUrl };
 
+  const isDirectOnly = file.size <= DIRECT_MAX_BYTES;
   const msg: ChatMessage = {
     id: msgId,
     fromId: currentUser.value.id,
@@ -1206,6 +1317,7 @@ function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
     kind,
     text: caption,
     p2p: true,
+    directOnly: isDirectOnly || undefined,
     fileName: file.name,
     fileSize: formatByteSize(file.size),
     fileBytes: file.size,
@@ -1239,7 +1351,20 @@ function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
     });
   }
 
-  // Immediately upload to cloud storage so recipients receive it even when offline
+  // Up to 100 MB: direct device-to-device transfer only (never cloud)
+  if (isDirectOnly) {
+    if (!isSelf && presenceMap.value[peerId]?.online) {
+      realtime.sendInboxPacket(peerId, {
+        type: 'direct_ready',
+        fromId: currentUser.value.id,
+        deviceId: MY_DEVICE_ID,
+        msgIds: [msgId],
+      });
+    }
+    return;
+  }
+
+  // Over 100 MB: upload to cloud storage so huge files (1 GB+) work even offline
   void startCloudUpload(peerId, msgId, file);
 }
 
@@ -1396,6 +1521,7 @@ async function loadAccountData(userId: string) {
     for (const m of [...savedPub, ...publicMessages.value]) byId.set(m.id, m);
     publicMessages.value = Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
   }
+  void hydrateSavedP2PBlobs();
 }
 
 let persistChatsTimer: number | null = null;
@@ -1540,6 +1666,10 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
     }
   }
   persistChats();
+
+  if (isDirectOnlyMessage(nextMsg)) {
+    void autoRequestDirectFile(nextMsg);
+  }
 }
 
 function upsertPublicMessage(msg: ChatMessage, liveNotify = false) {
@@ -1604,6 +1734,7 @@ function setupRealtime(userId: string) {
           if (currentUser.value?.id !== myId) return;
           replayPendingHistoryMsgs();
           requestMissingMedia();
+          autoRequestPendingDirectFiles();
           if (didInitialBackfillForUser !== myId) {
             didInitialBackfillForUser = myId;
             const hasLocalData =
@@ -1629,6 +1760,8 @@ function setupRealtime(userId: string) {
       rawPresenceMap.value = { ...rawPresenceMap.value, [presence.id]: presence };
       if (presence.online && currentUser.value && presence.id !== currentUser.value.id) {
         retryPendingMessagesForPeer(presence.id);
+        notifyPeerDirectFilesReady(presence.id);
+        autoRequestPendingDirectFiles(presence.id);
       }
     },
     onAuditEntry(entry) {
@@ -1838,6 +1971,20 @@ function setupRealtime(userId: string) {
       if (packet.type === 'media_req') {
         if (packet.deviceId && packet.deviceId !== MY_DEVICE_ID) {
           void fulfillMediaRequest(packet.msgIds, packet.requesterId);
+        }
+        return;
+      }
+      if (packet.type === 'direct_ready') {
+        if (packet.deviceId && packet.deviceId !== MY_DEVICE_ID && Array.isArray(packet.msgIds)) {
+          const idSet = new Set(packet.msgIds);
+          for (const list of Object.values(chatsMap.value)) {
+            if (!Array.isArray(list)) continue;
+            for (const m of list) {
+              if (idSet.has(m.id) && isDirectOnlyMessage(m)) {
+                void autoRequestDirectFile(m);
+              }
+            }
+          }
         }
         return;
       }
@@ -2138,6 +2285,7 @@ function openChatWithPeer(peerId: string) {
   activeTab.value = 'chats';
   markConversationSeen(peerId);
   requestMissingMedia(peerId);
+  void hydrateSavedP2PBlobs(peerId).then(() => autoRequestPendingDirectFiles(peerId));
 }
 
 function sendChatMessage(

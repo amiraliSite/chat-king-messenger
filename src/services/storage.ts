@@ -1,10 +1,11 @@
 import type { AdminConfig, AuditEntry, CallRecord, ChatMessage, RelationRecord, UserProfile } from '../types/chat';
 
 const DB_NAME = 'chatking_persistent_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_KV = 'kv';
 const STORE_PROFILES = 'profiles';
+const STORE_MEDIA_BLOBS = 'media_blobs';
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -22,6 +23,9 @@ function openDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_PROFILES)) {
           db.createObjectStore(STORE_PROFILES, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_MEDIA_BLOBS)) {
+          db.createObjectStore(STORE_MEDIA_BLOBS);
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -347,6 +351,87 @@ export async function deleteProfilePersistent(userId: string): Promise<void> {
     try {
       const tx = db.transaction(STORE_PROFILES, 'readwrite');
       tx.objectStore(STORE_PROFILES).delete(userId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function saveMediaBlobPersistent(
+  msgId: string,
+  blob: Blob,
+  meta?: { name?: string; mime?: string }
+): Promise<void> {
+  if (!msgId || !blob) return;
+  const db = await openDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_MEDIA_BLOBS, 'readwrite');
+      tx.objectStore(STORE_MEDIA_BLOBS).put(
+        {
+          blob,
+          name: meta?.name || (blob instanceof File ? blob.name : 'file'),
+          mime: meta?.mime || blob.type || 'application/octet-stream',
+          savedAt: Date.now(),
+        },
+        msgId
+      );
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function loadMediaBlobPersistent(
+  msgId: string
+): Promise<{ blob: Blob; name: string; mime: string } | null> {
+  if (!msgId) return null;
+  const db = await openDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_MEDIA_BLOBS, 'readonly');
+      const req = tx.objectStore(STORE_MEDIA_BLOBS).get(msgId);
+      req.onsuccess = () => {
+        const res = req.result as { blob?: Blob; name?: string; mime?: string } | Blob | undefined;
+        if (!res) {
+          resolve(null);
+          return;
+        }
+        if (res instanceof Blob) {
+          resolve({ blob: res, name: res instanceof File ? res.name : 'file', mime: res.type || 'application/octet-stream' });
+          return;
+        }
+        if (res.blob instanceof Blob) {
+          resolve({
+            blob: res.blob,
+            name: res.name || 'file',
+            mime: res.mime || res.blob.type || 'application/octet-stream',
+          });
+          return;
+        }
+        resolve(null);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function deleteMediaBlobPersistent(msgId: string): Promise<void> {
+  if (!msgId) return;
+  const db = await openDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_MEDIA_BLOBS, 'readwrite');
+      tx.objectStore(STORE_MEDIA_BLOBS).delete(msgId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {

@@ -22,8 +22,9 @@ const CLOUD_BROKERS = [
 const MAX_RETAINED_BYTES = 420_000;
 export const CHUNK_THRESHOLD_CHARS = 160_000;
 export const MEDIA_CHUNK_SIZE = 44_000;
-export const FAST_INLINE_MEDIA_BYTES = 1.5 * 1024 * 1024; // Above 1.5 MB use fast direct binary cloud upload
+export const FAST_INLINE_MEDIA_BYTES = 1.5 * 1024 * 1024;
 export const MAX_SYNC_MEDIA_BYTES = 10 * 1024 * 1024;
+export const DIRECT_MAX_BYTES = 100 * 1024 * 1024; // Up to 100 MB: direct transfer only, never cloud
 
 export interface RealtimeListeners {
   onConnectionChange?: (state: ConnectionState, endpoint: string) => void;

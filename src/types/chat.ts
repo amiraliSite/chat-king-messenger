@@ -50,6 +50,7 @@ export interface ChatMessage {
   fileName?: string;
   fileSize?: string;
   p2p?: boolean;
+  directOnly?: boolean;
   cloudUrl?: string;
   fileBytes?: number;
   fileMime?: string;
@@ -218,6 +219,12 @@ export type InboxWirePacket =
       type: 'media_req';
       deviceId: string;
       requesterId?: string;
+      msgIds: string[];
+    }
+  | {
+      type: 'direct_ready';
+      fromId: string;
+      deviceId: string;
       msgIds: string[];
     };
 

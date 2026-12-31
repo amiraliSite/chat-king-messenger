@@ -7,8 +7,8 @@ const ICE_SERVERS: RTCIceServer[] = [
 ];
 
 const CHUNK_BYTES = 64 * 1024; // 64 KB binary frames (safe across Chrome, Safari, Firefox WebRTC)
-const HIGH_WATER_MARK = 1024 * 1024; // 1 MB buffer ceiling for backpressure
-const LOW_WATER_MARK = 256 * 1024; // Resume at 256 KB
+const HIGH_WATER_MARK = 4 * 1024 * 1024; // 4 MB buffer ceiling for high-speed throughput
+const LOW_WATER_MARK = 1024 * 1024; // Resume at 1 MB
 const CONNECT_TIMEOUT_MS = 18_000;
 const DISK_STREAM_THRESHOLD = 150 * 1024 * 1024; // Offer direct-to-disk streaming above 150 MB
 
@@ -35,7 +35,7 @@ interface TransferSession {
   bytesDone: number;
   startedAt: number;
   lastEmitAt: number;
-  file?: File;
+  file?: { blob: Blob; name: string; mime: string };
   fileName?: string;
   fileMime?: string;
   chunks?: Uint8Array[];
@@ -64,7 +64,7 @@ export class P2PFileTransferEngine {
   public onSignal: ((targetUserId: string, packet: RTCSignalPacket) => void) | null = null;
   public onProgress: ((state: P2PTransferState) => void) | null = null;
   public onFileReceived: ((msgId: string, blob: Blob | null, fileName: string, savedToDisk: boolean) => void) | null = null;
-  public getLocalFile: ((msgId: string) => File | undefined) | null = null;
+  public getLocalFile: ((msgId: string) => Promise<{ blob: Blob; name: string; mime: string } | undefined> | { blob: Blob; name: string; mime: string } | undefined) | null = null;
 
   public setIdentity(userId: string, deviceId: string) {
     this.myUserId = userId;
@@ -123,6 +123,11 @@ export class P2PFileTransferEngine {
       if (s.msgId === msgId) return s;
     }
     return undefined;
+  }
+
+  public isTransferActive(msgId: string): boolean {
+    const s = this.findSessionByMsgId(msgId);
+    return !!s && !s.canceled;
   }
 
   public cancelTransfer(msgId: string) {
@@ -322,17 +327,22 @@ export class P2PFileTransferEngine {
     };
   }
 
-  private async startSendingFile(session: TransferSession, dc: RTCDataChannel, file: File) {
+  private async startSendingFile(
+    session: TransferSession,
+    dc: RTCDataChannel,
+    source: { blob: Blob; name: string; mime: string }
+  ) {
     this.clearConnectTimer(session);
     session.startedAt = Date.now();
     this.emitProgress(session, 'transferring');
 
+    const { blob, name, mime } = source;
     const meta: FileMetaMsg = {
       t: 'meta',
       msgId: session.msgId,
-      name: file.name,
-      size: file.size,
-      mime: file.type || 'application/octet-stream',
+      name,
+      size: blob.size,
+      mime: mime || blob.type || 'application/octet-stream',
     };
     dc.send(JSON.stringify(meta));
     dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
@@ -354,19 +364,19 @@ export class P2PFileTransferEngine {
 
     let offset = 0;
     try {
-      while (offset < file.size) {
+      while (offset < blob.size) {
         if (session.canceled || dc.readyState !== 'open') break;
         if (dc.bufferedAmount > HIGH_WATER_MARK) {
           await waitLow();
           if (session.canceled || dc.readyState !== 'open') break;
         }
-        const end = Math.min(file.size, offset + CHUNK_BYTES);
-        const buf = await file.slice(offset, end).arrayBuffer();
+        const end = Math.min(blob.size, offset + CHUNK_BYTES);
+        const buf = await blob.slice(offset, end).arrayBuffer();
         dc.send(buf);
         offset = end;
         session.bytesDone = offset;
         const now = Date.now();
-        if (now - session.lastEmitAt > 180 || offset >= file.size) {
+        if (now - session.lastEmitAt > 180 || offset >= blob.size) {
           session.lastEmitAt = now;
           this.emitProgress(session, 'transferring');
         }
@@ -409,8 +419,8 @@ export class P2PFileTransferEngine {
 
     // Receiver asked us for a file we hold locally
     if (signal.kind === 'file_req' && signal.fileMsgId) {
-      const file = this.getLocalFile?.(signal.fileMsgId);
-      if (!file) return;
+      const source = await this.getLocalFile?.(signal.fileMsgId);
+      if (!source || !source.blob) return;
       if (this.sessions.has(signal.callId)) return;
 
       const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
@@ -428,11 +438,11 @@ export class P2PFileTransferEngine {
         pendingCandidates: [],
         canceled: false,
         connectTimer: null,
-        totalBytes: file.size,
+        totalBytes: source.blob.size,
         bytesDone: 0,
         startedAt: Date.now(),
         lastEmitAt: 0,
-        file,
+        file: source,
       };
       this.sessions.set(session.transferId, session);
       this.emitProgress(session, 'connecting');
@@ -453,7 +463,7 @@ export class P2PFileTransferEngine {
 
       dc.onopen = () => {
         if (!session.canceled) {
-          void this.startSendingFile(session, dc, file);
+          void this.startSendingFile(session, dc, source);
         }
       };
 
