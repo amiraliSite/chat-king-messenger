@@ -45,6 +45,7 @@ import {
   saveWallpaperPersistent,
   saveUnreadPersistent,
 } from './services/storage';
+import { P2PFileTransferEngine, formatByteSize } from './services/p2pTransfer';
 import { VoiceCallEngine } from './services/webrtc';
 import {
   DEFAULT_ADMIN_CONFIG,
@@ -59,6 +60,7 @@ import {
   type ChatMessage,
   type ConnectionState,
   type MainTab,
+  type P2PTransferState,
   type PresenceInfo,
   type RelationRecord,
   type RelationStatus,
@@ -178,6 +180,9 @@ function setMediaProgress(msgId: string, pct: number | null) {
 }
 
 function toWireMessage(msg: ChatMessage): ChatMessage {
+  if (msg.p2p) {
+    return { ...msg, mediaDataUrl: '', senderAvatar: undefined };
+  }
   const isChunked = !!msg.chunked || (!!msg.mediaDataUrl && msg.mediaDataUrl.length > CHUNK_THRESHOLD_CHARS);
   if (!isChunked) return { ...msg, senderAvatar: undefined };
   return {
@@ -1009,6 +1014,161 @@ const t = computed(() => COPY[settings.value.lang]);
 
 const realtime = new ChatKingRealtime();
 const voiceEngine = new VoiceCallEngine();
+const p2pEngine = new P2PFileTransferEngine();
+const localP2PFiles = new Map<string, File>();
+const p2pMediaUrls = ref<Record<string, string>>({});
+const p2pTransfers = ref<Record<string, P2PTransferState>>({});
+const p2pSavedToDisk = ref<Record<string, boolean>>({});
+let deletedForMeIds = new Set<string>();
+
+function loadDeletedForMe(userId: string) {
+  try {
+    const raw = localStorage.getItem(`ck_del_me_${userId}`);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        deletedForMeIds = new Set(arr.filter((x) => typeof x === 'string'));
+        return;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  deletedForMeIds = new Set();
+}
+
+function markDeletedForMe(userId: string, msgId: string) {
+  deletedForMeIds.add(msgId);
+  try {
+    const list = Array.from(deletedForMeIds).slice(-600);
+    localStorage.setItem(`ck_del_me_${userId}`, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+function revokeP2PUrl(msgId: string) {
+  const url = p2pMediaUrls.value[msgId];
+  if (url) {
+    try { URL.revokeObjectURL(url); } catch {}
+    const next = { ...p2pMediaUrls.value };
+    delete next[msgId];
+    p2pMediaUrls.value = next;
+  }
+  localP2PFiles.delete(msgId);
+}
+
+p2pEngine.getLocalFile = (msgId) => localP2PFiles.get(msgId);
+p2pEngine.onSignal = (targetUserId, packet) => {
+  realtime.sendRTCSignal(targetUserId, packet);
+};
+p2pEngine.onProgress = (state) => {
+  p2pTransfers.value = { ...p2pTransfers.value, [state.msgId]: state };
+};
+p2pEngine.onFileReceived = (msgId, blob, fileName, savedToDisk) => {
+  if (savedToDisk) {
+    p2pSavedToDisk.value = { ...p2pSavedToDisk.value, [msgId]: true };
+    return;
+  }
+  if (!blob) return;
+  const oldUrl = p2pMediaUrls.value[msgId];
+  if (oldUrl) {
+    try { URL.revokeObjectURL(oldUrl); } catch {}
+  }
+  const url = URL.createObjectURL(blob);
+  p2pMediaUrls.value = { ...p2pMediaUrls.value, [msgId]: url };
+  // Auto-save non-video files once download completes
+  const isVideo = blob.type.startsWith('video/');
+  if (!isVideo) {
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName || 'file';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch {
+      // ignore; user can tap the download button manually
+    }
+  }
+};
+
+function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
+  if (!currentUser.value || !activePeerId.value) return;
+  const peerId = activePeerId.value;
+  const isSelf = peerId === currentUser.value.id;
+  if (peerId === PUBLIC_ROOM_ID || peerId === SYSTEM_USER_ID) return;
+  if (isCurrentUserBanned.value || isCurrentUserDeleted.value) return;
+  if (!isSelf && !canCommunicateWith(peerId)) return;
+
+  const existingList = chatsMap.value[peerId] || [];
+  const lastTs = existingList.length ? existingList[existingList.length - 1].timestamp : 0;
+  const sendTs = Math.max(Date.now(), lastTs + 1);
+  const msgId = `msg_${sendTs}_${Math.random().toString(36).slice(2, 7)}`;
+
+  localP2PFiles.set(msgId, file);
+  const previewUrl = URL.createObjectURL(file);
+  p2pMediaUrls.value = { ...p2pMediaUrls.value, [msgId]: previewUrl };
+
+  const msg: ChatMessage = {
+    id: msgId,
+    fromId: currentUser.value.id,
+    toId: peerId,
+    senderName: currentUser.value.displayName,
+    kind,
+    text: caption,
+    p2p: true,
+    fileName: file.name,
+    fileSize: formatByteSize(file.size),
+    fileBytes: file.size,
+    fileMime: file.type || 'application/octet-stream',
+    senderDeviceId: MY_DEVICE_ID,
+    timestamp: sendTs,
+    ttlSec: chatTimersMap.value[peerId] || undefined,
+    expiresAt: chatTimersMap.value[peerId] ? sendTs + chatTimersMap.value[peerId] * 1000 : undefined,
+    status: isSelf ? 'seen' : 'sent',
+  };
+
+  playUiTone('send', settings.value.soundEnabled);
+  ensurePeerConversation(peerId);
+  chatsMap.value = {
+    ...chatsMap.value,
+    [peerId]: [...(chatsMap.value[peerId] || []), msg].sort(compareChatMessages),
+  };
+  persistChats();
+
+  const wireMsg = toWireMessage(msg);
+  realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
+  realtime.sendInboxPacket(currentUser.value.id, { type: 'message', message: wireMsg });
+
+  if (!isSelf) {
+    realtime.publishHistoryMessage(peerId, wireMsg);
+    const lightProfile: UserProfile = { ...currentUser.value, avatarDataUrl: '' };
+    realtime.sendInboxPacket(peerId, {
+      type: 'message',
+      message: wireMsg,
+      senderProfile: lightProfile,
+    });
+  }
+}
+
+function requestP2PFile(msg: ChatMessage) {
+  if (!currentUser.value || !msg.p2p) return;
+  p2pEngine.setIdentity(currentUser.value.id, MY_DEVICE_ID);
+  void p2pEngine.requestFile(
+    msg.id,
+    msg.fromId,
+    msg.fileName || (msg.kind === 'video' ? 'video.mp4' : 'file'),
+    msg.fileBytes || 0,
+    msg.fileMime || 'application/octet-stream',
+    msg.senderDeviceId
+  );
+}
+
+function cancelP2PTransfer(msgId: string) {
+  p2pEngine.cancelTransfer(msgId);
+}
+
 let pendingIncomingOffer: RTCSignalPacket | null = null;
 let callDurationTimer: number | null = null;
 
@@ -1210,6 +1370,7 @@ function mergeProfileIntoDirectory(profile: UserProfile) {
 
 function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
   if (!currentUser.value || !msg || !msg.id) return;
+  if (deletedForMeIds.has(msg.id)) return;
   const myId = currentUser.value.id;
   const peerId = msg.fromId === myId ? msg.toId : msg.fromId;
   if (!peerId || peerId === PUBLIC_ROOM_ID) return;
@@ -1434,6 +1595,7 @@ function setupRealtime(userId: string) {
     },
     onHistoryMessage(msg) {
       if (!currentUser.value || !msg || !msg.id) return;
+      if (deletedForMeIds.has(msg.id)) return;
       const myId = currentUser.value.id;
       if (msg.fromId !== myId) {
         const rel = getRelationStatus(msg.fromId);
@@ -1680,6 +1842,11 @@ function setupRealtime(userId: string) {
         const target = list.find((m) => m.id === packet.messageId);
         // Only allow remote delete for messages authored by the sender
         if (!target || target.fromId !== packet.fromId) return;
+        if (target.p2p) {
+          p2pEngine.cancelTransfer(packet.messageId);
+          revokeP2PUrl(packet.messageId);
+        }
+        markDeletedForMe(currentUser.value.id, packet.messageId);
         chatsMap.value = {
           ...chatsMap.value,
           [peerId]: list.filter((m) => m.id !== packet.messageId),
@@ -1699,6 +1866,8 @@ async function handleAuthenticated(profile: UserProfile, isNew: boolean, recordA
   mergeProfileIntoDirectory(profile);
   localStorage.setItem(SESSION_KEY, profile.id);
   await saveProfilePersistent(profile);
+  loadDeletedForMe(profile.id);
+  p2pEngine.setIdentity(profile.id, MY_DEVICE_ID);
   await loadAccountData(profile.id);
   realtime.setCurrentProfile(profile);
   setupRealtime(profile.id);
@@ -1743,6 +1912,15 @@ function handleLogout() {
   realtime.setCurrentProfile(null);
   realtime.disconnect();
   voiceEngine.cleanup();
+  p2pEngine.cleanup();
+  for (const url of Object.values(p2pMediaUrls.value)) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+  localP2PFiles.clear();
+  p2pMediaUrls.value = {};
+  p2pTransfers.value = {};
+  p2pSavedToDisk.value = {};
+  deletedForMeIds = new Set();
   localStorage.removeItem(SESSION_KEY);
   currentUser.value = null;
   activePeerId.value = null;
@@ -2067,30 +2245,50 @@ function handleEditMessage(messageId: string, newText: string) {
   }
 }
 
-function handleDeleteMessage(messageId: string) {
+function handleDeleteMessage(messageId: string, scope: 'me' | 'both' = 'both') {
   if (!activePeerId.value || !currentUser.value) return;
+  const myId = currentUser.value.id;
   const peerId = activePeerId.value;
   const list = chatsMap.value[peerId] || [];
   const target = list.find((m) => m.id === messageId);
+
+  if (target?.p2p) {
+    p2pEngine.cancelTransfer(messageId);
+    revokeP2PUrl(messageId);
+  }
   chatsMap.value = {
     ...chatsMap.value,
     [peerId]: list.filter((m) => m.id !== messageId),
   };
   persistChats();
-  realtime.deleteHistoryMessage(currentUser.value.id, messageId, target?.chunkCount || 0);
-  realtime.sendInboxPacket(currentUser.value.id, {
+
+  if (scope === 'me') {
+    markDeletedForMe(myId, messageId);
+    realtime.deleteHistoryMessage(myId, messageId, target?.chunkCount || 0);
+    realtime.sendInboxPacket(myId, {
+      type: 'delete',
+      messageId,
+      fromId: myId,
+      toId: peerId,
+    });
+    return;
+  }
+
+  // Scope === 'both': delete for sender's own devices AND recipient
+  markDeletedForMe(myId, messageId);
+  realtime.deleteHistoryMessage(myId, messageId, target?.chunkCount || 0);
+  realtime.sendInboxPacket(myId, {
     type: 'delete',
     messageId,
-    fromId: currentUser.value.id,
+    fromId: myId,
     toId: peerId,
   });
-  // If deleting own message in a DM, delete it for the recipient too
-  if (target && target.fromId === currentUser.value.id && peerId !== currentUser.value.id) {
+  if (target && target.fromId === myId && peerId !== myId) {
     realtime.deleteHistoryMessage(peerId, messageId, target?.chunkCount || 0);
     realtime.sendInboxPacket(peerId, {
       type: 'delete',
       messageId,
-      fromId: currentUser.value.id,
+      fromId: myId,
       toId: peerId,
     });
   }
@@ -2286,6 +2484,10 @@ async function startVoiceCall(peerId: string, callType: 'audio' | 'video' = 'aud
 
 async function handleIncomingRTCSignal(signal: RTCSignalPacket) {
   if (!currentUser.value) return;
+  if (signal.purpose === 'file') {
+    await p2pEngine.handleSignal(signal);
+    return;
+  }
   if (signal.kind === 'offer' && signal.sdp) {
     if (!canCommunicateWith(signal.fromId)) {
       realtime.sendRTCSignal(signal.fromId, {
@@ -2520,6 +2722,11 @@ onUnmounted(() => {
   flushPersistChatsNow();
   realtime.disconnect();
   voiceEngine.cleanup();
+  p2pEngine.cleanup();
+  for (const url of Object.values(p2pMediaUrls.value)) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+  localP2PFiles.clear();
   if (presenceTickTimer) window.clearInterval(presenceTickTimer);
   if (expiryTimer) window.clearInterval(expiryTimer);
   if (callDurationTimer) window.clearInterval(callDurationTimer);
@@ -2822,12 +3029,18 @@ onUnmounted(() => {
               :voice-enabled="adminConfig.voiceEnabled"
               :media-enabled="adminConfig.mediaEnabled"
               :media-progress="mediaProgressMap"
+              :p2p-transfers="p2pTransfers"
+              :p2p-media-urls="p2pMediaUrls"
+              :p2p-saved-to-disk="p2pSavedToDisk"
               @back="activePeerId = null"
               @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
               @send-image="(url, caption) => sendChatMessage('image', caption, { mediaDataUrl: url })"
               @send-video="(url, caption) => sendChatMessage('video', caption, { mediaDataUrl: url })"
               @send-file="(url, name, size, caption) => sendChatMessage('file', caption, { mediaDataUrl: url, fileName: name, fileSize: size })"
+              @send-p2p-file="sendP2PFile"
+              @request-p2p="requestP2PFile"
+              @cancel-p2p="cancelP2PTransfer"
               @send-game="(gameData) => sendChatMessage('game', 'Tic-Tac-Toe Game', { gameData })"
               @send-location="(lat, lng, caption) => sendChatMessage('location', caption, { latitude: lat, longitude: lng })"
               @start-call="(ctype) => activePeerId && startVoiceCall(activePeerId, ctype)"

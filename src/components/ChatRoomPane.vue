@@ -37,8 +37,9 @@ import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
 import { MAX_SYNC_MEDIA_BYTES } from '../services/realtime';
+import { formatByteSize } from '../services/p2pTransfer';
 import { COPY } from '../services/i18n';
-import { SYSTEM_USER_ID, type AdminBadgeType, type AppLang, type ChatMessage, type PresenceInfo, type RelationStatus, type UserProfile } from '../types/chat';
+import { SYSTEM_USER_ID, type AdminBadgeType, type AppLang, type ChatMessage, type P2PTransferState, type PresenceInfo, type RelationStatus, type UserProfile } from '../types/chat';
 
 const props = defineProps<{
   lang: AppLang;
@@ -60,6 +61,9 @@ const props = defineProps<{
   voiceEnabled?: boolean;
   mediaEnabled?: boolean;
   mediaProgress?: Record<string, number>;
+  p2pTransfers?: Record<string, P2PTransferState>;
+  p2pMediaUrls?: Record<string, string>;
+  p2pSavedToDisk?: Record<string, boolean>;
 }>();
 
 const emit = defineEmits<{
@@ -69,6 +73,9 @@ const emit = defineEmits<{
   (e: 'send-image', dataUrl: string, caption: string): void;
   (e: 'send-video', dataUrl: string, caption: string): void;
   (e: 'send-file', dataUrl: string, fileName: string, fileSize: string, caption: string): void;
+  (e: 'send-p2p-file', file: File, kind: 'video' | 'file', caption: string): void;
+  (e: 'request-p2p', msg: ChatMessage): void;
+  (e: 'cancel-p2p', messageId: string): void;
   (e: 'send-game', gameData: any): void;
   (e: 'send-location', lat: number, lng: number, caption: string): void;
   (e: 'start-call', callType: 'audio' | 'video'): void;
@@ -76,7 +83,7 @@ const emit = defineEmits<{
   (e: 'typing', isTyping: boolean): void;
   (e: 'react', messageId: string, emoji: string): void;
   (e: 'edit-msg', messageId: string, text: string): void;
-  (e: 'delete-msg', messageId: string): void;
+  (e: 'delete-msg', messageId: string, scope: 'me' | 'both'): void;
   (e: 'delete-chat'): void;
   (e: 'toggle-pin-chat'): void;
   (e: 'toggle-pin-msg', messageId: string): void;
@@ -98,13 +105,49 @@ function onMediaPlaybackError(msgId: string) {
   mediaPlaybackErrors.value = { ...mediaPlaybackErrors.value, [msgId]: true };
 }
 
-function isDeadBlobMedia(msg: ChatMessage): boolean {
-  return !!msg.mediaDataUrl && msg.mediaDataUrl.startsWith('blob:');
+function getP2PTransfer(id: string): P2PTransferState | undefined {
+  return props.p2pTransfers?.[id];
 }
 
-function formatMaxMb(): string {
-  const mb = Math.round(MAX_SYNC_MEDIA_BYTES / (1024 * 1024));
-  return props.lang === 'fa' ? `${mb} مگابایت` : `${mb} MB`;
+function getP2PMediaUrl(id: string): string {
+  return props.p2pMediaUrls?.[id] || '';
+}
+
+function p2pPercent(state?: P2PTransferState): number {
+  if (!state || !state.totalBytes) return 0;
+  return Math.max(0, Math.min(100, Math.round((state.bytesDone / state.totalBytes) * 100)));
+}
+
+function p2pErrorText(code?: string): string {
+  if (props.lang === 'fa') {
+    if (code === 'timeout') return 'دستگاه مقابل پاسخ نداد. مطمئن شوید هر دو گوشی آنلاین و داخل برنامه هستند.';
+    if (code === 'conn_failed' || code === 'dc_error' || code === 'dc_closed') return 'ارتباط مستقیم قطع شد. دوباره تلاش کنید.';
+    return 'ارسال یا دریافت مستقیم انجام نشد.';
+  }
+  if (code === 'timeout') return 'Peer did not respond. Keep both devices online in the app.';
+  return 'Direct transfer failed. Please retry.';
+}
+
+const deleteModalMsg = ref<ChatMessage | null>(null);
+
+function requestDeleteMessage(msg: ChatMessage) {
+  activeMenuMsgId.value = null;
+  if (!isSaved.value && !isSystem.value && msg.fromId === props.currentUser.id) {
+    deleteModalMsg.value = msg;
+    return;
+  }
+  emit('delete-msg', msg.id, 'me');
+}
+
+function confirmDeleteMessage(scope: 'me' | 'both') {
+  const target = deleteModalMsg.value;
+  deleteModalMsg.value = null;
+  if (!target) return;
+  emit('delete-msg', target.id, scope);
+}
+
+function isDeadBlobMedia(msg: ChatMessage): boolean {
+  return !msg.p2p && !!msg.mediaDataUrl && msg.mediaDataUrl.startsWith('blob:');
 }
 
 function getMediaProgress(id: string): number | undefined {
@@ -139,17 +182,16 @@ function handleFilePick(e: Event) {
   if (!file) return;
   target.value = '';
   mediaError.value = '';
+  // No size cap: files over 10 MB stream directly P2P via WebRTC DataChannel
   if (file.size > MAX_SYNC_MEDIA_BYTES) {
-    mediaError.value =
-      props.lang === 'fa'
-        ? `برای همگام‌سازی خودکار بین همه دستگاه‌ها، حداکثر حجم فایل ${formatMaxMb()} است.`
-        : `Max file size for cross-device sync is ${formatMaxMb()}.`;
+    emit('send-p2p-file', file, 'file', draftText.value.trim());
+    draftText.value = '';
     return;
   }
-  const sizeMb = (file.size / (1024 * 1024)).toFixed(1) + ' MB';
+  const sizeText = formatByteSize(file.size);
   const reader = new FileReader();
   reader.onload = () => {
-    emit('send-file', reader.result as string, file.name, sizeMb, draftText.value.trim());
+    emit('send-file', reader.result as string, file.name, sizeText, draftText.value.trim());
     draftText.value = '';
   };
   reader.onerror = () => {
@@ -456,11 +498,10 @@ async function handleMediaPick(e: Event) {
 
   const isVideo = file.type.startsWith('video/');
   if (isVideo) {
+    // No size cap: videos over 10 MB (including 1 GB+) stream directly P2P via WebRTC DataChannel
     if (file.size > MAX_SYNC_MEDIA_BYTES) {
-      mediaError.value =
-        props.lang === 'fa'
-          ? `برای همگام‌سازی خودکار بین همه دستگاه‌ها، حداکثر حجم ویدیو ${formatMaxMb()} است.`
-          : `Max video size for cross-device sync is ${formatMaxMb()}.`;
+      emit('send-p2p-file', file, 'video', draftText.value.trim());
+      draftText.value = '';
       return;
     }
     try {
@@ -873,9 +914,118 @@ onUnmounted(() => {
           </div>
 
 
+          <!-- Unlimited P2P Direct Video / File Card (1 GB+ supported) -->
+          <div
+            v-if="msg.p2p"
+            class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 space-y-2 min-w-0 w-full max-w-[270px]"
+          >
+            <video
+              v-if="msg.kind === 'video' && getP2PMediaUrl(msg.id)"
+              :src="getP2PMediaUrl(msg.id)"
+              controls
+              playsinline
+              preload="metadata"
+              class="rounded-lg max-h-64 w-full object-cover bg-black"
+            />
+            <div class="flex items-center justify-between gap-2 min-w-0">
+              <div class="flex items-center gap-2 min-w-0">
+                <Video v-if="msg.kind === 'video'" class="w-5 h-5 shrink-0 opacity-90" />
+                <FileText v-else class="w-5 h-5 shrink-0 opacity-90" />
+                <div class="min-w-0">
+                  <p class="text-xs font-bold truncate">{{ msg.fileName || (msg.kind === 'video' ? 'Video' : 'File') }}</p>
+                  <p class="text-[10px] opacity-80 font-mono-num">
+                    {{ msg.fileSize || formatByteSize(msg.fileBytes || 0) }} · {{ lang === 'fa' ? 'مستقیم P2P' : 'Direct P2P' }}
+                  </p>
+                </div>
+              </div>
+              <a
+                v-if="getP2PMediaUrl(msg.id)"
+                :href="getP2PMediaUrl(msg.id)"
+                :download="msg.fileName || 'file'"
+                @click.stop
+                class="p-2 rounded-lg bg-black/20 dark:bg-white/20 text-xs font-bold flex items-center justify-center shrink-0 hover:opacity-90"
+                :aria-label="lang === 'fa' ? 'ذخیره فایل' : 'Save file'"
+              >
+                <Download class="w-4 h-4" />
+              </a>
+            </div>
+
+            <!-- Transfer progress -->
+            <template v-if="getP2PTransfer(msg.id)?.phase === 'connecting' || getP2PTransfer(msg.id)?.phase === 'transferring'">
+              <div class="space-y-1">
+                <div class="flex items-center justify-between gap-2 text-[10px] font-bold">
+                  <span class="flex items-center gap-1.5 min-w-0">
+                    <Loader2 class="w-3 h-3 animate-spin shrink-0" />
+                    <span class="truncate">
+                      {{
+                        getP2PTransfer(msg.id)?.phase === 'connecting'
+                          ? (lang === 'fa' ? 'در حال اتصال مستقیم...' : 'Connecting P2P...')
+                          : (getP2PTransfer(msg.id)?.direction === 'send'
+                              ? (lang === 'fa' ? 'در حال ارسال...' : 'Sending...')
+                              : (lang === 'fa' ? 'در حال دریافت...' : 'Receiving...'))
+                      }}
+                    </span>
+                  </span>
+                  <span class="font-mono-num shrink-0">{{ p2pPercent(getP2PTransfer(msg.id)) }}%</span>
+                </div>
+                <div class="w-full h-1.5 rounded-full bg-black/15 dark:bg-white/15 overflow-hidden">
+                  <div
+                    class="h-full rounded-full bg-current transition-all duration-150"
+                    :style="{ width: `${Math.max(3, p2pPercent(getP2PTransfer(msg.id)))}%` }"
+                  />
+                </div>
+                <div class="flex items-center justify-between text-[10px] opacity-80 font-mono-num">
+                  <span>{{ formatByteSize(getP2PTransfer(msg.id)?.bytesDone || 0) }} / {{ formatByteSize(getP2PTransfer(msg.id)?.totalBytes || msg.fileBytes || 0) }}</span>
+                  <span v-if="(getP2PTransfer(msg.id)?.speedBps || 0) > 0">{{ formatByteSize(getP2PTransfer(msg.id)!.speedBps) }}/s</span>
+                </div>
+                <button
+                  type="button"
+                  @click.stop="emit('cancel-p2p', msg.id)"
+                  class="w-full py-1.5 rounded-lg bg-black/20 dark:bg-white/20 text-[11px] font-bold hover:opacity-90"
+                >
+                  {{ lang === 'fa' ? 'لغو' : 'Cancel' }}
+                </button>
+              </div>
+            </template>
+
+            <!-- Completed to disk -->
+            <p v-else-if="p2pSavedToDisk?.[msg.id]" class="text-[11px] font-bold opacity-90">
+              {{ lang === 'fa' ? 'فایل مستقیم روی حافظه دستگاه ذخیره شد.' : 'Saved directly to device storage.' }}
+            </p>
+
+            <!-- Error notice + retry -->
+            <div v-else-if="getP2PTransfer(msg.id)?.phase === 'error'" class="space-y-1.5">
+              <p class="text-[10px] leading-relaxed opacity-90">{{ p2pErrorText(getP2PTransfer(msg.id)?.error) }}</p>
+              <button
+                v-if="!getP2PMediaUrl(msg.id)"
+                type="button"
+                @click.stop="emit('request-p2p', msg)"
+                class="w-full py-1.5 rounded-lg bg-black/20 dark:bg-white/20 text-[11px] font-bold"
+              >
+                {{ lang === 'fa' ? 'تلاش مجدد' : 'Retry' }}
+              </button>
+            </div>
+
+            <!-- Receiver download button -->
+            <button
+              v-else-if="!getP2PMediaUrl(msg.id)"
+              type="button"
+              @click.stop="emit('request-p2p', msg)"
+              class="w-full py-2 rounded-lg bg-black/20 dark:bg-white/20 text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-90"
+            >
+              <Download class="w-4 h-4" />
+              <span>{{ lang === 'fa' ? 'دریافت مستقیم' : 'Download Direct' }}</span>
+            </button>
+
+            <!-- Sender idle hint -->
+            <p v-else-if="msg.fromId === currentUser.id" class="text-[10px] opacity-80 leading-relaxed">
+              {{ lang === 'fa' ? 'آماده ارسال مستقیم بدون محدودیت حجم — هر دو دستگاه باید هم‌زمان آنلاین باشند.' : 'Ready for direct unlimited P2P transfer while both devices stay online.' }}
+            </p>
+          </div>
+
           <!-- Chunked media receiving progress -->
           <div
-            v-if="isMediaDownloading(msg)"
+            v-else-if="isMediaDownloading(msg)"
             class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 min-w-0 w-full max-w-[260px] space-y-2"
           >
             <div class="flex items-center justify-between gap-2 text-xs font-bold">
@@ -1133,7 +1283,7 @@ onUnmounted(() => {
           <button
             v-if="canChat"
             type="button"
-            @click="emit('delete-msg', msg.id); activeMenuMsgId = null"
+            @click="requestDeleteMessage(msg)"
             class="w-8 h-8 rounded-lg hover:bg-rose-500/10 text-rose-500 flex items-center justify-center"
             aria-label="Delete"
           >
@@ -1618,6 +1768,51 @@ onUnmounted(() => {
               {{ t.close }}
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Delete Single Message Choice Modal (Sender in DM) -->
+    <div
+      v-if="deleteModalMsg"
+      @click="deleteModalMsg = null"
+      class="fixed inset-0 z-[55] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div
+        @click.stop
+        class="w-full max-w-xs rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 p-5 space-y-3 shadow-2xl text-center"
+      >
+        <div class="w-12 h-12 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center mx-auto">
+          <Trash2 class="w-6 h-6" />
+        </div>
+        <div class="space-y-1">
+          <h3 class="text-sm font-extrabold">{{ lang === 'fa' ? 'حذف پیام' : 'Delete message' }}</h3>
+          <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            {{ lang === 'fa' ? 'می‌خواهید این پیام فقط برای شما حذف شود یا برای هر دو طرف؟' : 'Delete this message only for you or for both sides?' }}
+          </p>
+        </div>
+        <div class="space-y-2 pt-1">
+          <button
+            type="button"
+            @click="confirmDeleteMessage('both')"
+            class="w-full min-h-[42px] rounded-xl bg-rose-500 text-white text-xs font-bold hover:opacity-95"
+          >
+            {{ lang === 'fa' ? 'حذف برای هر دو طرف' : 'Delete for everyone' }}
+          </button>
+          <button
+            type="button"
+            @click="confirmDeleteMessage('me')"
+            class="w-full min-h-[42px] rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-xs font-bold hover:opacity-90"
+          >
+            {{ lang === 'fa' ? 'حذف فقط برای من' : 'Delete only for me' }}
+          </button>
+          <button
+            type="button"
+            @click="deleteModalMsg = null"
+            class="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-500 dark:text-slate-400"
+          >
+            {{ t.cancelBtn }}
+          </button>
         </div>
       </div>
     </div>

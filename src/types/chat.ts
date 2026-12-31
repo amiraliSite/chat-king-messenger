@@ -49,6 +49,10 @@ export interface ChatMessage {
   expiresAt?: number;
   fileName?: string;
   fileSize?: string;
+  p2p?: boolean;
+  fileBytes?: number;
+  fileMime?: string;
+  senderDeviceId?: string;
   gameData?: {
     board: (string | null)[];
     turn: string;
@@ -58,6 +62,16 @@ export interface ChatMessage {
   latitude?: number;
   longitude?: number;
   status: MessageStatus;
+}
+
+export interface P2PTransferState {
+  msgId: string;
+  direction: 'send' | 'receive';
+  phase: 'connecting' | 'transferring' | 'done' | 'error' | 'canceled';
+  bytesDone: number;
+  totalBytes: number;
+  speedBps: number;
+  error?: string;
 }
 
 export interface CallRecord {
@@ -103,7 +117,11 @@ export interface UserSettings {
 }
 
 export interface RTCSignalPacket {
-  kind: 'offer' | 'answer' | 'ice' | 'hangup' | 'reject';
+  kind: 'offer' | 'answer' | 'ice' | 'hangup' | 'reject' | 'file_req' | 'file_cancel';
+  purpose?: 'call' | 'file';
+  fileMsgId?: string;
+  fromDeviceId?: string;
+  toDeviceId?: string;
   callType?: 'audio' | 'video';
   callId: string;
   fromId: string;
