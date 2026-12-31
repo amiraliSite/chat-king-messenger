@@ -673,8 +673,8 @@ export class ChatKingRealtime {
     const total = Math.ceil(dataUrl.length / MEDIA_CHUNK_SIZE);
     if (!uniqueOwners.length || total === 0) return 0;
 
-    // Sliding window of 6 concurrent in-flight chunks: ~3x faster while still awaiting every PUBACK
-    const WINDOW = 6;
+    // Sliding window of 8 concurrent in-flight chunks: fast inline delivery while still awaiting every PUBACK
+    const WINDOW = 8;
     let nextIdx = 0;
     let completed = 0;
 
