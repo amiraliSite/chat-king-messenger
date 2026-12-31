@@ -312,17 +312,20 @@ async function handleMediaPick(e: Event) {
 
   const isVideo = file.type.startsWith('video/');
   if (isVideo) {
-    if (file.size > 50 * 1024 * 1024) {
-      alert(props.lang === 'fa' ? 'حجم ویدیو نباید بیشتر از ۵۰ مگابایت باشد.' : 'Video file cannot exceed 50MB.');
+    if (file.size > 1024 * 1024 * 1024) {
+      alert(props.lang === 'fa' ? 'حجم ویدیو نباید بیشتر از ۱ گیگابایت باشد.' : 'Video file cannot exceed 1GB.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result as string;
-      emit('send-video', dataUrl, draftText.value.trim());
-      draftText.value = '';
-    };
-    reader.readAsDataURL(file);
+    const mediaUrl =
+      file.size > 35 * 1024 * 1024
+        ? URL.createObjectURL(file)
+        : await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result as string);
+            reader.readAsDataURL(file);
+          });
+    emit('send-video', mediaUrl, draftText.value.trim());
+    draftText.value = '';
     return;
   }
 
