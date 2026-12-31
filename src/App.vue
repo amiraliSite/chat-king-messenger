@@ -109,6 +109,12 @@ const activePeerId = ref<string | null>(null);
 const isAdminVaultRoute = ref(false);
 const adminConfig = ref<AdminConfig>({ ...DEFAULT_ADMIN_CONFIG });
 const dismissedBannerKey = ref('');
+async function handleDirectInstall() {
+  const res = await triggerInstall();
+  if (res === 'ios') {
+    alert(settings.value.lang === 'fa' ? 'برای نصب در آیفون: دکمه Share در مرورگر را بزنید و گزینه Add to Home Screen را انتخاب کنید.' : 'To install on iOS: tap the Share button and select Add to Home Screen.');
+  }
+}
 function dismissBanner() {
   dismissedBannerKey.value = activeBannerKey.value;
   try {
@@ -1202,7 +1208,7 @@ function openChatWithPeer(peerId: string) {
 }
 
 function sendChatMessage(
-  kind: 'text' | 'voice' | 'image',
+  kind: 'text' | 'voice' | 'image' | 'video',
   text: string,
   extra?: { mediaDataUrl?: string; voiceDurationSec?: number; replyTo?: ChatMessage }
 ) {
@@ -1860,6 +1866,43 @@ onUnmounted(() => {
       </button>
     </div>
 
+    <!-- Floating PWA Install Prompt Notification -->
+    <div
+      v-if="!isInstalled && !dismissInstallBanner && canPromptInstall"
+      class="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-6 sm:max-w-sm z-50 rounded-2xl bg-[#0D131F]/95 backdrop-blur-xl border border-amber-400/40 p-4 shadow-2xl text-slate-100 flex items-center justify-between gap-3"
+    >
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-10 h-10 rounded-xl accent-bg flex items-center justify-center shrink-0 shadow-md">
+          <Smartphone class="w-5 h-5 text-slate-950" />
+        </div>
+        <div class="min-w-0">
+          <p class="text-xs font-extrabold truncate">
+            {{ settings.lang === 'fa' ? 'نصب برنامه روی صفحه گوشی' : 'Install App on Home Screen' }}
+          </p>
+          <p class="text-[11px] text-slate-400 truncate">
+            {{ settings.lang === 'fa' ? 'برای دسترسی سریع و بدون مرورگر' : 'For fast access & offline support' }}
+          </p>
+        </div>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          @click="handleDirectInstall"
+          class="min-h-[38px] px-3.5 rounded-xl bg-amber-400 text-slate-950 font-extrabold text-xs shadow hover:opacity-95 transition"
+        >
+          {{ settings.lang === 'fa' ? 'نصب' : 'Install' }}
+        </button>
+        <button
+          type="button"
+          @click="dismissInstallBanner = true"
+          class="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] flex items-center justify-center text-slate-400 hover:text-slate-200"
+          aria-label="Close"
+        >
+          <X class="w-4 h-4" />
+        </button>
+      </div>
+    </div>
+
     <!-- Offline status strip -->
     <div
       v-if="!isNetworkOnline"
@@ -2098,6 +2141,7 @@ onUnmounted(() => {
               @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
               @send-image="(url, caption) => sendChatMessage('image', caption, { mediaDataUrl: url })"
+              @send-video="(url, caption) => sendChatMessage('video', caption, { mediaDataUrl: url })"
               @start-call="(ctype) => activePeerId && startVoiceCall(activePeerId, ctype)"
               @open-peer="openChatWithPeer"
               @typing="handleTypingEmit"

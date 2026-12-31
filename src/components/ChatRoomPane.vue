@@ -59,6 +59,7 @@ const emit = defineEmits<{
   (e: 'send-text', text: string, replyTo?: ChatMessage): void;
   (e: 'send-voice', dataUrl: string, durationSec: number): void;
   (e: 'send-image', dataUrl: string, caption: string): void;
+  (e: 'send-video', dataUrl: string, caption: string): void;
   (e: 'start-call', callType: 'audio' | 'video'): void;
   (e: 'open-peer', peerId: string): void;
   (e: 'typing', isTyping: boolean): void;
@@ -301,6 +302,42 @@ function onDraftInput() {
     lastTypingSentAt = 0;
     emit('typing', false);
   }, 2000);
+}
+
+async function handleMediaPick(e: Event) {
+  const target = e.target as HTMLInputElement;
+  const file = target.files?.[0];
+  if (!file) return;
+  target.value = '';
+
+  const isVideo = file.type.startsWith('video/');
+  if (isVideo) {
+    if (file.size > 50 * 1024 * 1024) {
+      alert(props.lang === 'fa' ? 'حجم ویدیو نباید بیشتر از ۵۰ مگابایت باشد.' : 'Video file cannot exceed 50MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result as string;
+      emit('send-video', dataUrl, draftText.value.trim());
+      draftText.value = '';
+    };
+    reader.readAsDataURL(file);
+    return;
+  }
+
+  try {
+    const compressed = await compressImageFile(file, 1280, 0.82);
+    emit('send-image', compressed, draftText.value.trim());
+    draftText.value = '';
+  } catch {
+    const reader = new FileReader();
+    reader.onload = () => {
+      emit('send-image', reader.result as string, draftText.value.trim());
+      draftText.value = '';
+    };
+    reader.readAsDataURL(file);
+  }
 }
 
 function submitText() {
@@ -673,6 +710,14 @@ onUnmounted(() => {
             alt="Chat photo"
             class="rounded-xl max-h-64 w-auto object-cover mb-1.5"
           />
+          <!-- Video attachment -->
+          <video
+            v-if="msg.kind === 'video' && msg.mediaDataUrl"
+            :src="msg.mediaDataUrl"
+            controls
+            playsinline
+            class="rounded-xl max-h-72 w-full object-cover mb-1.5 bg-black"
+          />
 
           <!-- Voice attachment with 1x / 1.5x / 2x speed control -->
           <div v-if="msg.kind === 'voice' && msg.mediaDataUrl" class="flex items-center gap-2 py-1 min-w-[220px]">
@@ -913,9 +958,10 @@ onUnmounted(() => {
       <label
         v-if="!isRecording && mediaEnabled !== false"
         class="min-w-[40px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0"
+        title="ارسال عکس یا ویدیو"
       >
         <ImageIcon class="w-5 h-5" />
-        <input type="file" accept="image/*" class="hidden" @change="handleImagePick" />
+        <input type="file" accept="image/*,video/*" class="hidden" @change="handleMediaPick" />
       </label>
 
       <!-- Disappearing Message Timer Picker -->

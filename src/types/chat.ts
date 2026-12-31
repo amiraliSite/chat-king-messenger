@@ -23,7 +23,7 @@ export interface PresenceInfo {
   lastSeen: number;
 }
 
-export type MessageKind = 'text' | 'voice' | 'image';
+export type MessageKind = 'text' | 'voice' | 'image' | 'video';
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'seen';
 
 export interface ChatMessage {
