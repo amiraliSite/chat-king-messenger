@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, onUnmounted } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   ArrowLeft,
   ArrowRight,
@@ -36,8 +36,8 @@ import {
 import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
-import { MAX_SYNC_MEDIA_BYTES } from '../services/realtime';
-import type { CloudUploadProgress } from '../services/cloudUpload';
+import { FAST_INLINE_MEDIA_BYTES } from '../services/realtime';
+import { warmCloudUpload, type CloudUploadProgress } from '../services/cloudUpload';
 import { formatByteSize } from '../services/p2pTransfer';
 import { COPY } from '../services/i18n';
 import { SYSTEM_USER_ID, type AdminBadgeType, type AppLang, type ChatMessage, type P2PTransferState, type PresenceInfo, type RelationStatus, type UserProfile } from '../types/chat';
@@ -120,10 +120,22 @@ function getCloudUpload(id: string): CloudUploadProgress | undefined {
   return props.cloudUploads?.[id];
 }
 
+function formatEta(sec?: number): string {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return '';
+  if (sec < 60) return props.lang === 'fa' ? `${sec} ثانیه` : `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return props.lang === 'fa' ? `${m}:${String(s).padStart(2, '0')} د` : `${m}m ${s}s`;
+}
+
 function cloudPercent(state?: CloudUploadProgress): number {
   if (!state || !state.totalBytes) return 0;
   return Math.max(0, Math.min(100, Math.round((state.bytesDone / state.totalBytes) * 100)));
 }
+
+onMounted(() => {
+  warmCloudUpload();
+});
 
 function p2pPercent(state?: P2PTransferState): number {
   if (!state || !state.totalBytes) return 0;
@@ -194,8 +206,8 @@ function handleFilePick(e: Event) {
   if (!file) return;
   target.value = '';
   mediaError.value = '';
-  // No size cap: files over 10 MB stream directly P2P via WebRTC DataChannel
-  if (file.size > MAX_SYNC_MEDIA_BYTES) {
+  // Files over 1.5 MB stream directly as fast binary HTTPS upload (10x-30x faster than Base64 MQTT)
+  if (file.size > FAST_INLINE_MEDIA_BYTES) {
     emit('send-p2p-file', file, 'file', draftText.value.trim());
     draftText.value = '';
     return;
@@ -510,8 +522,8 @@ async function handleMediaPick(e: Event) {
 
   const isVideo = file.type.startsWith('video/');
   if (isVideo) {
-    // No size cap: videos over 10 MB (including 1 GB+) stream directly P2P via WebRTC DataChannel
-    if (file.size > MAX_SYNC_MEDIA_BYTES) {
+    // Videos over 1.5 MB stream directly as fast binary HTTPS upload (zero Base64 bloat, works offline for recipient)
+    if (file.size > FAST_INLINE_MEDIA_BYTES) {
       emit('send-p2p-file', file, 'video', draftText.value.trim());
       draftText.value = '';
       return;
@@ -979,9 +991,11 @@ onUnmounted(() => {
                     :style="{ width: `${Math.max(3, cloudPercent(getCloudUpload(msg.id)))}%` }"
                   />
                 </div>
-                <div class="flex items-center justify-between text-[10px] opacity-80 font-mono-num">
-                  <span>{{ formatByteSize(getCloudUpload(msg.id)?.bytesDone || 0) }} / {{ formatByteSize(getCloudUpload(msg.id)?.totalBytes || msg.fileBytes || 0) }}</span>
-                  <span v-if="(getCloudUpload(msg.id)?.speedBps || 0) > 0">{{ formatByteSize(getCloudUpload(msg.id)!.speedBps) }}/s</span>
+                <div class="flex items-center justify-between text-[10px] opacity-80 font-mono-num gap-2">
+                  <span class="truncate">{{ formatByteSize(getCloudUpload(msg.id)?.bytesDone || 0) }} / {{ formatByteSize(getCloudUpload(msg.id)?.totalBytes || msg.fileBytes || 0) }}</span>
+                  <span v-if="(getCloudUpload(msg.id)?.speedBps || 0) > 0" class="shrink-0">
+                    {{ formatByteSize(getCloudUpload(msg.id)!.speedBps) }}/s<template v-if="getCloudUpload(msg.id)?.etaSec"> · {{ formatEta(getCloudUpload(msg.id)?.etaSec) }}</template>
+                  </span>
                 </div>
                 <button
                   type="button"

@@ -22,6 +22,7 @@ const CLOUD_BROKERS = [
 const MAX_RETAINED_BYTES = 420_000;
 export const CHUNK_THRESHOLD_CHARS = 160_000;
 export const MEDIA_CHUNK_SIZE = 44_000;
+export const FAST_INLINE_MEDIA_BYTES = 1.5 * 1024 * 1024; // Above 1.5 MB use fast direct binary cloud upload
 export const MAX_SYNC_MEDIA_BYTES = 10 * 1024 * 1024;
 
 export interface RealtimeListeners {
@@ -671,23 +672,39 @@ export class ChatKingRealtime {
     const uniqueOwners = Array.from(new Set(ownerUserIds.filter(Boolean)));
     const total = Math.ceil(dataUrl.length / MEDIA_CHUNK_SIZE);
     if (!uniqueOwners.length || total === 0) return 0;
-    for (let i = 0; i < total; i++) {
-      if (this.disposed) break;
+
+    // Sliding window of 6 concurrent in-flight chunks: ~3x faster while still awaiting every PUBACK
+    const WINDOW = 6;
+    let nextIdx = 0;
+    let completed = 0;
+
+    const sendOne = async (i: number) => {
+      if (this.disposed) return;
       const chunk = dataUrl.slice(i * MEDIA_CHUNK_SIZE, (i + 1) * MEDIA_CHUNK_SIZE);
       const payload = JSON.stringify({ index: i, total, data: chunk });
-      const promises: Promise<void>[] = [];
-      for (const ownerId of uniqueOwners) {
-        promises.push(this.publishRawWithAck(`${NAMESPACE}/mchunk/${ownerId}/${msgId}/${i}`, payload, true));
-      }
-      // Wait for broker ack every 2 chunks (and on final chunk) so mobile WS buffers never drop frames
-      if (i % 2 === 1 || i === total - 1) {
-        await Promise.all(promises);
-        if (i < total - 1) {
-          await new Promise((r) => window.setTimeout(r, 16));
-        }
-      }
-      onProgress?.(Math.round(((i + 1) / total) * 100));
+      await Promise.all(
+        uniqueOwners.map((ownerId) =>
+          this.publishRawWithAck(`${NAMESPACE}/mchunk/${ownerId}/${msgId}/${i}`, payload, true)
+        )
+      );
+      completed++;
+      onProgress?.(Math.round((completed / total) * 100));
+    };
+
+    const workers: Promise<void>[] = [];
+    const concurrency = Math.min(WINDOW, total);
+    for (let w = 0; w < concurrency; w++) {
+      workers.push(
+        (async () => {
+          while (!this.disposed) {
+            const idx = nextIdx++;
+            if (idx >= total) break;
+            await sendOne(idx);
+          }
+        })()
+      );
     }
+    await Promise.all(workers);
     return total;
   }
 

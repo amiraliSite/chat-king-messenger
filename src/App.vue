@@ -1120,8 +1120,57 @@ async function startCloudUpload(peerId: string, msgId: string, file: File) {
       realtime.publishHistoryMessage(peerId, wireMsg);
       realtime.sendInboxPacket(peerId, { type: 'message', message: wireMsg });
     }
-  } catch {
-    // Error / cancel state already emitted into cloudUploads
+  } catch (err) {
+    // If cloud upload fails for a file <= 10 MB (not canceled), automatically fall back to fast MQTT chunks
+    const wasCanceled = err instanceof Error && err.message === 'canceled';
+    if (!wasCanceled && file.size <= 10 * 1024 * 1024 && currentUser.value?.id === myId) {
+      try {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('read_failed'));
+          reader.readAsDataURL(file);
+        });
+        const cleanUrl = dataUrl.replace(/^(data:[^;,]+);[^,]*;base64,/, '$1;base64,');
+        const chunkCount = Math.ceil(cleanUrl.length / MEDIA_CHUNK_SIZE);
+        const list = chatsMap.value[peerId] || [];
+        const idx = list.findIndex((m) => m.id === msgId);
+        if (idx >= 0) {
+          const updated: ChatMessage = {
+            ...list[idx],
+            p2p: undefined,
+            mediaDataUrl: cleanUrl,
+            chunked: true,
+            chunkCount,
+          };
+          const nextList = [...list];
+          nextList[idx] = updated;
+          chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+          persistChats();
+          const wireMsg = toWireMessage(updated);
+          const owners = isSelf ? [myId] : [myId, peerId];
+          realtime.publishHistoryMessage(myId, wireMsg);
+          realtime.sendInboxPacket(myId, { type: 'message', message: wireMsg });
+          if (!isSelf) {
+            realtime.publishHistoryMessage(peerId, wireMsg);
+            realtime.sendInboxPacket(peerId, { type: 'message', message: wireMsg });
+          }
+          const nextCloud = { ...cloudUploads.value };
+          delete nextCloud[msgId];
+          cloudUploads.value = nextCloud;
+          activeMediaUploads.add(msgId);
+          setMediaProgress(msgId, 1);
+          try {
+            await realtime.publishMediaChunks(owners, msgId, cleanUrl, (pct) => setMediaProgress(msgId, pct));
+          } finally {
+            activeMediaUploads.delete(msgId);
+            setMediaProgress(msgId, null);
+          }
+        }
+      } catch {
+        // Error state remains visible in cloudUploads for manual retry
+      }
+    }
   }
 }
 
