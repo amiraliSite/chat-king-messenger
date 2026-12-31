@@ -486,7 +486,7 @@ function exportJsonBackup() {
   <div
     v-if="!unlocked"
     dir="rtl"
-    class="min-h-screen bg-[#060910] text-slate-100 flex items-center justify-center p-4 relative overflow-hidden"
+    class="min-h-screen bg-[#060910] text-slate-100 flex items-center justify-center p-4 relative overflow-y-auto"
   >
     <div class="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_20%,rgba(229,184,75,0.12),transparent_55%)]" />
 
@@ -566,7 +566,7 @@ function exportJsonBackup() {
     @mousemove="resetIdleTimer"
     @click="resetIdleTimer"
     @keydown="resetIdleTimer"
-    class="min-h-screen bg-[#060910] text-slate-100 flex flex-col"
+    class="min-h-screen bg-[#060910] text-slate-100 flex flex-col overflow-y-auto"
   >
     <!-- Toast Feedback -->
     <div
