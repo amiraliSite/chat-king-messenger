@@ -205,9 +205,9 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="min-h-screen flex flex-col justify-between bg-slate-50 dark:bg-[#080C14] ck-royal-glow text-slate-900 dark:text-slate-100 p-3 sm:p-6 overflow-x-hidden">
+  <div class="min-h-screen flex flex-col justify-between bg-slate-50 dark:bg-[#080C14] ck-royal-glow text-slate-900 dark:text-slate-100 p-3 sm:p-6 overflow-y-auto">
     <!-- Top Controls -->
-    <header class="max-w-5xl w-full mx-auto flex items-center justify-between gap-2 py-1 px-1 sm:px-0">
+    <header class="max-w-5xl w-full mx-auto flex items-center justify-between gap-2 py-1 px-1 sm:px-0 shrink-0">
       <div class="flex items-center gap-2.5">
         <div class="w-10 h-10 rounded-xl accent-bg flex items-center justify-center shadow-sm">
           <Crown class="w-5 h-5" />
@@ -250,7 +250,7 @@ async function handleSubmit() {
     </header>
 
     <!-- Main Split Hero + Auth Form -->
-    <main class="max-w-5xl w-full mx-auto my-auto py-4 sm:py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-center">
+    <main class="max-w-5xl w-full mx-auto my-auto py-8 sm:py-12 mb-16 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-center">
       <!-- Left Editorial Showcase -->
       <section class="lg:col-span-6 space-y-5 text-center lg:text-start">
         <p class="text-xs font-semibold accent-text tracking-wide flex items-center justify-center lg:justify-start gap-1.5">
