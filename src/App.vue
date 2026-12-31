@@ -13,7 +13,7 @@ import VoiceCallOverlay from './components/VoiceCallOverlay.vue';
 import { usePWAInstall } from './composables/usePWAInstall';
 import { hashPassword, playUiTone } from './services/crypto';
 import { COPY } from './services/i18n';
-import { CHUNK_THRESHOLD_CHARS, DIRECT_MAX_BYTES, MEDIA_CHUNK_SIZE, ChatKingRealtime } from './services/realtime';
+import { CHUNK_THRESHOLD_CHARS, DIRECT_MAX_BYTES, MAX_SYNC_MEDIA_BYTES, MEDIA_CHUNK_SIZE, ChatKingRealtime } from './services/realtime';
 import {
   detectDeviceSummary,
   ejectToPublicRoot,
@@ -1067,9 +1067,18 @@ function revokeP2PUrl(msgId: string, purgeBlob = true) {
 }
 
 const autoDirectAttemptAt = new Map<string, number>();
+const directFallbackTimers = new Map<string, number>();
+
+function clearDirectFallbackTimer(msgId: string) {
+  const t = directFallbackTimers.get(msgId);
+  if (t !== undefined) {
+    window.clearTimeout(t);
+    directFallbackTimers.delete(msgId);
+  }
+}
 
 function isDirectOnlyMessage(msg: ChatMessage): boolean {
-  return !!msg.p2p && !msg.cloudUrl && (!!msg.directOnly || (msg.fileBytes || 0) <= DIRECT_MAX_BYTES);
+  return !!msg.p2p && !msg.cloudUrl && !!msg.directOnly;
 }
 
 async function hydrateSavedP2PBlobs(onlyPeerId?: string) {
@@ -1168,6 +1177,31 @@ p2pEngine.onSignal = (targetUserId, packet) => {
 };
 p2pEngine.onProgress = (state) => {
   p2pTransfers.value = { ...p2pTransfers.value, [state.msgId]: state };
+  if (state.phase === 'transferring' && state.bytesDone > 0) {
+    clearDirectFallbackTimer(state.msgId);
+  } else if (state.phase === 'done' || state.phase === 'canceled') {
+    clearDirectFallbackTimer(state.msgId);
+  } else if (state.phase === 'error' && state.direction === 'send') {
+    clearDirectFallbackTimer(state.msgId);
+    const file = localP2PFiles.get(state.msgId);
+    if (file && !cloudUploads.value[state.msgId] && !activeMediaUploads.has(state.msgId)) {
+      for (const [peerId, list] of Object.entries(chatsMap.value)) {
+        const idx = list.findIndex((m) => m.id === state.msgId);
+        if (idx >= 0) {
+          const copy = [...list];
+          copy[idx] = { ...list[idx], directOnly: undefined };
+          chatsMap.value = { ...chatsMap.value, [peerId]: copy };
+          persistChats();
+          if (file.size <= MAX_SYNC_MEDIA_BYTES) {
+            void fallbackToInlineMqtt(peerId, state.msgId, file);
+          } else {
+            void startCloudUpload(peerId, state.msgId, file);
+          }
+          break;
+        }
+      }
+    }
+  }
 };
 p2pEngine.onFileReceived = (msgId, blob, fileName, savedToDisk) => {
   if (savedToDisk) {
@@ -1201,6 +1235,55 @@ p2pEngine.onFileReceived = (msgId, blob, fileName, savedToDisk) => {
   }
 };
 
+async function fallbackToInlineMqtt(peerId: string, msgId: string, file: File) {
+  if (!currentUser.value) return;
+  const myId = currentUser.value.id;
+  const isSelf = peerId === myId;
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('read_failed'));
+    reader.readAsDataURL(file);
+  });
+  if (!currentUser.value || currentUser.value.id !== myId) return;
+  const cleanUrl = dataUrl.replace(/^(data:[^;,]+);[^,]*;base64,/, '$1;base64,');
+  const chunkCount = Math.ceil(cleanUrl.length / MEDIA_CHUNK_SIZE);
+  const list = chatsMap.value[peerId] || [];
+  const idx = list.findIndex((m) => m.id === msgId);
+  if (idx < 0) return;
+  const updated: ChatMessage = {
+    ...list[idx],
+    p2p: undefined,
+    directOnly: undefined,
+    mediaDataUrl: cleanUrl,
+    chunked: true,
+    chunkCount,
+  };
+  const nextList = [...list];
+  nextList[idx] = updated;
+  chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+  persistChats();
+  const wireMsg = toWireMessage(updated);
+  const owners = isSelf ? [myId] : [myId, peerId];
+  realtime.publishHistoryMessage(myId, wireMsg);
+  realtime.sendInboxPacket(myId, { type: 'message', message: wireMsg });
+  if (!isSelf) {
+    realtime.publishHistoryMessage(peerId, wireMsg);
+    realtime.sendInboxPacket(peerId, { type: 'message', message: wireMsg });
+  }
+  const nextCloud = { ...cloudUploads.value };
+  delete nextCloud[msgId];
+  cloudUploads.value = nextCloud;
+  activeMediaUploads.add(msgId);
+  setMediaProgress(msgId, 1);
+  try {
+    await realtime.publishMediaChunks(owners, msgId, cleanUrl, (pct) => setMediaProgress(msgId, pct));
+  } finally {
+    activeMediaUploads.delete(msgId);
+    setMediaProgress(msgId, null);
+  }
+}
+
 async function startCloudUpload(peerId: string, msgId: string, file: File) {
   if (!currentUser.value) return;
   const myId = currentUser.value.id;
@@ -1213,7 +1296,7 @@ async function startCloudUpload(peerId: string, msgId: string, file: File) {
     const list = chatsMap.value[peerId] || [];
     const idx = list.findIndex((m) => m.id === msgId);
     if (idx < 0) return;
-    const updated: ChatMessage = { ...list[idx], cloudUrl: downloadUrl };
+    const updated: ChatMessage = { ...list[idx], directOnly: undefined, cloudUrl: downloadUrl };
     const nextList = [...list];
     nextList[idx] = updated;
     chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
@@ -1227,52 +1310,11 @@ async function startCloudUpload(peerId: string, msgId: string, file: File) {
       realtime.sendInboxPacket(peerId, { type: 'message', message: wireMsg });
     }
   } catch (err) {
-    // If cloud upload fails for a file <= 10 MB (not canceled), automatically fall back to fast MQTT chunks
+    // If upload fails for a file <= MAX_SYNC_MEDIA_BYTES (not canceled), automatically fall back to fast MQTT chunks
     const wasCanceled = err instanceof Error && err.message === 'canceled';
-    if (!wasCanceled && file.size <= 10 * 1024 * 1024 && currentUser.value?.id === myId) {
+    if (!wasCanceled && file.size <= MAX_SYNC_MEDIA_BYTES && currentUser.value?.id === myId) {
       try {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(new Error('read_failed'));
-          reader.readAsDataURL(file);
-        });
-        const cleanUrl = dataUrl.replace(/^(data:[^;,]+);[^,]*;base64,/, '$1;base64,');
-        const chunkCount = Math.ceil(cleanUrl.length / MEDIA_CHUNK_SIZE);
-        const list = chatsMap.value[peerId] || [];
-        const idx = list.findIndex((m) => m.id === msgId);
-        if (idx >= 0) {
-          const updated: ChatMessage = {
-            ...list[idx],
-            p2p: undefined,
-            mediaDataUrl: cleanUrl,
-            chunked: true,
-            chunkCount,
-          };
-          const nextList = [...list];
-          nextList[idx] = updated;
-          chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
-          persistChats();
-          const wireMsg = toWireMessage(updated);
-          const owners = isSelf ? [myId] : [myId, peerId];
-          realtime.publishHistoryMessage(myId, wireMsg);
-          realtime.sendInboxPacket(myId, { type: 'message', message: wireMsg });
-          if (!isSelf) {
-            realtime.publishHistoryMessage(peerId, wireMsg);
-            realtime.sendInboxPacket(peerId, { type: 'message', message: wireMsg });
-          }
-          const nextCloud = { ...cloudUploads.value };
-          delete nextCloud[msgId];
-          cloudUploads.value = nextCloud;
-          activeMediaUploads.add(msgId);
-          setMediaProgress(msgId, 1);
-          try {
-            await realtime.publishMediaChunks(owners, msgId, cleanUrl, (pct) => setMediaProgress(msgId, pct));
-          } finally {
-            activeMediaUploads.delete(msgId);
-            setMediaProgress(msgId, null);
-          }
-        }
+        await fallbackToInlineMqtt(peerId, msgId, file);
       } catch {
         // Error state remains visible in cloudUploads for manual retry
       }
@@ -1290,7 +1332,8 @@ function retryCloudUpload(msgId: string) {
 function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
   if (!currentUser.value || !activePeerId.value) return;
   const peerId = activePeerId.value;
-  const isSelf = peerId === currentUser.value.id;
+  const myId = currentUser.value.id;
+  const isSelf = peerId === myId;
   if (peerId === PUBLIC_ROOM_ID || peerId === SYSTEM_USER_ID) return;
   if (isCurrentUserBanned.value || isCurrentUserDeleted.value) return;
   if (!isSelf && !canCommunicateWith(peerId)) return;
@@ -1308,16 +1351,17 @@ function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
   const previewUrl = URL.createObjectURL(file);
   p2pMediaUrls.value = { ...p2pMediaUrls.value, [msgId]: previewUrl };
 
-  const isDirectOnly = file.size <= DIRECT_MAX_BYTES;
+  const peerIsOnline = !isSelf && !!presenceMap.value[peerId]?.online;
+  const tryDirectFirst = peerIsOnline && file.size <= DIRECT_MAX_BYTES;
   const msg: ChatMessage = {
     id: msgId,
-    fromId: currentUser.value.id,
+    fromId: myId,
     toId: peerId,
     senderName: currentUser.value.displayName,
     kind,
     text: caption,
     p2p: true,
-    directOnly: isDirectOnly || undefined,
+    directOnly: tryDirectFirst || undefined,
     fileName: file.name,
     fileSize: formatByteSize(file.size),
     fileBytes: file.size,
@@ -1338,34 +1382,60 @@ function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
   persistChats();
 
   const wireMsg = toWireMessage(msg);
-  realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
-  realtime.sendInboxPacket(currentUser.value.id, { type: 'message', message: wireMsg });
-
   if (!isSelf) {
-    realtime.publishHistoryMessage(peerId, wireMsg);
     const lightProfile: UserProfile = { ...currentUser.value, avatarDataUrl: '' };
     realtime.sendInboxPacket(peerId, {
       type: 'message',
       message: wireMsg,
       senderProfile: lightProfile,
     });
+    realtime.publishHistoryMessage(peerId, wireMsg);
   }
+  realtime.sendInboxPacket(myId, { type: 'message', message: wireMsg });
+  realtime.publishHistoryMessage(myId, wireMsg);
 
-  // Up to 100 MB: direct device-to-device transfer only (never cloud)
-  if (isDirectOnly) {
-    if (!isSelf && presenceMap.value[peerId]?.online) {
-      realtime.sendInboxPacket(peerId, {
-        type: 'direct_ready',
-        fromId: currentUser.value.id,
-        deviceId: MY_DEVICE_ID,
-        msgIds: [msgId],
-      });
-    }
+  // When peer is online (<= 100 MB), try instant direct WebRTC first with automatic 8s offline/NAT fallback
+  if (tryDirectFirst) {
+    realtime.sendInboxPacket(peerId, {
+      type: 'direct_ready',
+      fromId: myId,
+      deviceId: MY_DEVICE_ID,
+      msgIds: [msgId],
+    });
+    const timer = window.setTimeout(() => {
+      directFallbackTimers.delete(msgId);
+      if (!currentUser.value || currentUser.value.id !== myId) return;
+      const tState = p2pTransfers.value[msgId];
+      if (tState?.phase === 'done' || tState?.phase === 'canceled') return;
+      if (tState?.phase === 'transferring' && (tState.bytesDone || 0) > 0) return;
+
+      p2pEngine.cancelTransfer(msgId);
+      // Clear directOnly so message updates to offline-capable delivery
+      const list = chatsMap.value[peerId] || [];
+      const idx = list.findIndex((m) => m.id === msgId);
+      if (idx < 0) return;
+      const cleared: ChatMessage = { ...list[idx], directOnly: undefined };
+      const copy = [...list];
+      copy[idx] = cleared;
+      chatsMap.value = { ...chatsMap.value, [peerId]: copy };
+      persistChats();
+
+      if (file.size <= MAX_SYNC_MEDIA_BYTES) {
+        void fallbackToInlineMqtt(peerId, msgId, file);
+      } else {
+        void startCloudUpload(peerId, msgId, file);
+      }
+    }, 8000);
+    directFallbackTimers.set(msgId, timer);
     return;
   }
 
-  // Over 100 MB: upload to cloud storage so huge files (1 GB+) work even offline
-  void startCloudUpload(peerId, msgId, file);
+  // Recipient offline (or > 100 MB): immediately deliver so sending never gets stuck waiting!
+  if (file.size <= MAX_SYNC_MEDIA_BYTES) {
+    void fallbackToInlineMqtt(peerId, msgId, file);
+  } else {
+    void startCloudUpload(peerId, msgId, file);
+  }
 }
 
 function requestP2PFile(msg: ChatMessage) {
@@ -1382,6 +1452,7 @@ function requestP2PFile(msg: ChatMessage) {
 }
 
 function cancelP2PTransfer(msgId: string) {
+  clearDirectFallbackTimer(msgId);
   cancelCloudUpload(msgId);
   p2pEngine.cancelTransfer(msgId);
 }

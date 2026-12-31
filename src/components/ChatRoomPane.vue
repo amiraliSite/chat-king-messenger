@@ -36,7 +36,7 @@ import {
 import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
-import { DIRECT_MAX_BYTES, FAST_INLINE_MEDIA_BYTES, MAX_SYNC_MEDIA_BYTES } from '../services/realtime';
+import { FAST_INLINE_MEDIA_BYTES, MAX_SYNC_MEDIA_BYTES } from '../services/realtime';
 import { warmCloudUpload, type CloudUploadProgress } from '../services/cloudUpload';
 import { formatByteSize } from '../services/p2pTransfer';
 import { COPY } from '../services/i18n';
@@ -121,7 +121,7 @@ function getCloudUpload(id: string): CloudUploadProgress | undefined {
 }
 
 function isDirectOnly(msg: ChatMessage): boolean {
-  return !!msg.p2p && !msg.cloudUrl && (!!msg.directOnly || (msg.fileBytes || 0) <= DIRECT_MAX_BYTES);
+  return !!msg.p2p && !msg.cloudUrl && !!msg.directOnly;
 }
 
 function formatEta(sec?: number): string {

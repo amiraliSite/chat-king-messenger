@@ -21,10 +21,10 @@ const CLOUD_BROKERS = [
 ];
 const MAX_RETAINED_BYTES = 420_000;
 export const CHUNK_THRESHOLD_CHARS = 180_000;
-export const MEDIA_CHUNK_SIZE = 96_000;
+export const MEDIA_CHUNK_SIZE = 110_000;
 export const FAST_INLINE_MEDIA_BYTES = 2 * 1024 * 1024; // Above 2 MB use instant WebRTC direct when peer is online
-export const MAX_SYNC_MEDIA_BYTES = 10 * 1024 * 1024;
-export const DIRECT_MAX_BYTES = 100 * 1024 * 1024; // Up to 100 MB: direct transfer only, never cloud
+export const MAX_SYNC_MEDIA_BYTES = 15 * 1024 * 1024; // Up to 15 MB inline MQTT offline delivery
+export const DIRECT_MAX_BYTES = 100 * 1024 * 1024; // Up to 100 MB direct P2P when peer is online
 
 export interface RealtimeListeners {
   onConnectionChange?: (state: ConnectionState, endpoint: string) => void;
@@ -677,8 +677,8 @@ export class ChatKingRealtime {
     const total = Math.ceil(dataUrl.length / MEDIA_CHUNK_SIZE);
     if (!uniqueOwners.length || total === 0) return 0;
 
-    // Sliding window of 12 concurrent 96KB chunks: ~4x faster inline delivery
-    const WINDOW = 12;
+    // Sliding window of 18 concurrent 110KB chunks: fast offline-capable inline delivery
+    const WINDOW = 18;
     let nextIdx = 0;
     let completed = 0;
 
