@@ -34,6 +34,7 @@ export default defineConfig({
         categories: ['social', 'communication'],
         start_url: BASE,
         scope: BASE,
+        prefer_related_applications: false,
         icons: [
           {
             src: `${BASE}pwa-192x192.png`,

@@ -17,6 +17,20 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Vazirmatn:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" />
     <title>Zahra Princess | زهرا پرنسس — پیام‌رسان حرفه‌ای موبایل</title>
+    <script>
+      window.__ckInstallPrompt = null;
+      window.__ckAppInstalled = false;
+      window.addEventListener('beforeinstallprompt', function (e) {
+        e.preventDefault();
+        window.__ckInstallPrompt = e;
+        window.dispatchEvent(new CustomEvent('ck-install-ready'));
+      });
+      window.addEventListener('appinstalled', function () {
+        window.__ckAppInstalled = true;
+        window.__ckInstallPrompt = null;
+        window.dispatchEvent(new CustomEvent('ck-install-done'));
+      });
+    </script>
   </head>
   <body class="bg-slate-50 text-slate-900 dark:bg-[#0B0F17] dark:text-slate-100 antialiased selection:bg-amber-500/30">
     <div id="app"></div>

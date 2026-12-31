@@ -627,7 +627,8 @@ const callsLog = ref<CallRecord[]>([]);
 const auditEntries = ref<AuditEntry[]>(loadAuditLogSync());
 const connectionState = ref<ConnectionState>('connecting');
 const connectedEndpoint = ref('');
-const installHelpModal = ref<'none' | 'ios' | 'manual'>('none');
+const installHelpModal = ref<'none' | 'ios' | 'inapp' | 'manual'>('none');
+const installLinkCopied = ref(false);
 const dismissInstallBanner = ref(false);
 
 const { canPromptInstall, isInstalled, isNetworkOnline, triggerInstall } = usePWAInstall();
@@ -1271,11 +1272,26 @@ function handleLogout() {
 }
 
 async function handleInstallApp() {
+  installLinkCopied.value = false;
   const result = await triggerInstall();
-  if (result === 'ios') {
+  if (result === 'installed' || result === 'dismissed') {
+    installHelpModal.value = 'none';
+  } else if (result === 'ios') {
     installHelpModal.value = 'ios';
-  } else if (result === 'manual') {
+  } else if (result === 'inapp') {
+    installHelpModal.value = 'inapp';
+  } else {
     installHelpModal.value = 'manual';
+  }
+}
+
+async function copyAppUrlForBrowser() {
+  try {
+    await navigator.clipboard.writeText(window.location.href.split('#')[0]);
+    installLinkCopied.value = true;
+    window.setTimeout(() => { installLinkCopied.value = false; }, 2200);
+  } catch {
+    // ignore
   }
 }
 
@@ -2229,6 +2245,7 @@ onUnmounted(() => {
             :directory="directory"
             :badges="adminConfig.badges"
             :show-install-btn="!isInstalled && !hideChatInstall"
+            :can-direct-install="!!canPromptInstall"
             @select-peer="openChatWithPeer"
             @open-direct-id="openChatWithPeer"
             @install-app="handleInstallApp"
@@ -2423,24 +2440,57 @@ onUnmounted(() => {
     <!-- PWA Install Guide Modal -->
     <div
       v-if="installHelpModal !== 'none'"
+      @click="installHelpModal = 'none'"
       class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
     >
-      <div class="w-full max-w-sm rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
+      <div
+        @click.stop
+        class="w-full max-w-sm rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+      >
         <div class="flex items-center justify-between">
           <h3 class="text-base font-extrabold">
-            {{ installHelpModal === 'ios' ? t.iosGuideTitle : t.installAppBtn }}
+            {{
+              installHelpModal === 'ios'
+                ? t.iosGuideTitle
+                : installHelpModal === 'inapp'
+                  ? (settings.lang === 'fa' ? 'باز کردن در مرورگر کروم' : 'Open in Browser')
+                  : t.installAppBtn
+            }}
           </h3>
           <button type="button" @click="installHelpModal = 'none'" class="p-1.5">
             <X class="w-4 h-4" />
           </button>
         </div>
         <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
-          {{ installHelpModal === 'ios' ? t.iosGuideBody : t.manualInstallBody }}
+          {{
+            installHelpModal === 'ios'
+              ? t.iosGuideBody
+              : installHelpModal === 'inapp'
+                ? (settings.lang === 'fa'
+                    ? 'شما داخل مرورگر داخلی (مثل تلگرام یا اینستاگرام) هستید که اجازه نصب مستقیم نمی‌دهد. لینک زیر را کپی کنید و در کروم باز کنید تا دکمه نصب مستقیم فعال شود.'
+                    : 'You are inside an in-app browser which blocks direct installation. Copy the link below and open it in Chrome to install directly.')
+                : (settings.lang === 'fa'
+                    ? 'مرورگر این گوشی هنوز پنجره نصب خودکار را فعال نکرده است (مثلاً در حالت ناشناس/Incognito یا پس از رد کردن قبلی).\n۱. در منوی سه‌نقطه بالای کروم گزینه «Install app / نصب برنامه» یا «Add to Home screen» را بزنید.\n۲. اگر گزینه نبود، یک‌بار صفحه را رفرش کنید یا در مرورگر اصلی کروم (خارج از حالت ناشناس) باز کنید.'
+                    : t.manualInstallBody)
+          }}
         </p>
+        <button
+          v-if="installHelpModal === 'inapp'"
+          type="button"
+          @click="copyAppUrlForBrowser"
+          class="w-full min-h-[44px] rounded-xl accent-bg text-xs font-bold"
+        >
+          {{
+            installLinkCopied
+              ? (settings.lang === 'fa' ? 'لینک کپی شد! در کروم باز کنید' : 'Copied! Open in Chrome')
+              : (settings.lang === 'fa' ? 'کپی لینک برنامه' : 'Copy App Link')
+          }}
+        </button>
         <button
           type="button"
           @click="installHelpModal = 'none'"
-          class="w-full min-h-[44px] rounded-xl accent-bg text-xs font-bold"
+          class="w-full min-h-[44px] rounded-xl text-xs font-bold"
+          :class="installHelpModal === 'inapp' ? 'border border-slate-200 dark:border-slate-700' : 'accent-bg'"
         >
           {{ t.close }}
         </button>

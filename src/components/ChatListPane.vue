@@ -36,6 +36,7 @@ const props = defineProps<{
   directory: Record<string, UserProfile>;
   badges?: Record<string, AdminBadgeType>;
   showInstallBtn?: boolean;
+  canDirectInstall?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -120,7 +121,13 @@ function getPreview(conv: ConversationSummary): string {
           class="flex-1 min-h-[38px] px-3 rounded-lg accent-bg text-xs font-extrabold flex items-center justify-center gap-2 hover:opacity-95 active:scale-[0.99] transition"
         >
           <Smartphone class="w-4 h-4 shrink-0" />
-          <span class="truncate">{{ lang === 'fa' ? 'نصب وب‌اپ' : 'Install Web App' }}</span>
+          <span class="truncate">
+            {{
+              canDirectInstall
+                ? (lang === 'fa' ? 'نصب مستقیم وب‌اپ' : 'Install App Directly')
+                : (lang === 'fa' ? 'نصب وب‌اپ' : 'Install Web App')
+            }}
+          </span>
         </button>
         <button
           type="button"
