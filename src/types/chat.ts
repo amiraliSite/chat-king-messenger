@@ -50,6 +50,7 @@ export interface ChatMessage {
   fileName?: string;
   fileSize?: string;
   p2p?: boolean;
+  cloudUrl?: string;
   fileBytes?: number;
   fileMime?: string;
   senderDeviceId?: string;

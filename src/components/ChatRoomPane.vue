@@ -37,6 +37,7 @@ import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
 import { MAX_SYNC_MEDIA_BYTES } from '../services/realtime';
+import type { CloudUploadProgress } from '../services/cloudUpload';
 import { formatByteSize } from '../services/p2pTransfer';
 import { COPY } from '../services/i18n';
 import { SYSTEM_USER_ID, type AdminBadgeType, type AppLang, type ChatMessage, type P2PTransferState, type PresenceInfo, type RelationStatus, type UserProfile } from '../types/chat';
@@ -64,6 +65,7 @@ const props = defineProps<{
   p2pTransfers?: Record<string, P2PTransferState>;
   p2pMediaUrls?: Record<string, string>;
   p2pSavedToDisk?: Record<string, boolean>;
+  cloudUploads?: Record<string, CloudUploadProgress>;
 }>();
 
 const emit = defineEmits<{
@@ -76,6 +78,7 @@ const emit = defineEmits<{
   (e: 'send-p2p-file', file: File, kind: 'video' | 'file', caption: string): void;
   (e: 'request-p2p', msg: ChatMessage): void;
   (e: 'cancel-p2p', messageId: string): void;
+  (e: 'retry-cloud-upload', messageId: string): void;
   (e: 'send-game', gameData: any): void;
   (e: 'send-location', lat: number, lng: number, caption: string): void;
   (e: 'start-call', callType: 'audio' | 'video'): void;
@@ -111,6 +114,15 @@ function getP2PTransfer(id: string): P2PTransferState | undefined {
 
 function getP2PMediaUrl(id: string): string {
   return props.p2pMediaUrls?.[id] || '';
+}
+
+function getCloudUpload(id: string): CloudUploadProgress | undefined {
+  return props.cloudUploads?.[id];
+}
+
+function cloudPercent(state?: CloudUploadProgress): number {
+  if (!state || !state.totalBytes) return 0;
+  return Math.max(0, Math.min(100, Math.round((state.bytesDone / state.totalBytes) * 100)));
 }
 
 function p2pPercent(state?: P2PTransferState): number {
@@ -914,7 +926,7 @@ onUnmounted(() => {
           </div>
 
 
-          <!-- Unlimited P2P Direct Video / File Card (1 GB+ supported) -->
+          <!-- Large Video / File Card (Cloud Offline Delivery + P2P Fallback, 1 GB+ supported) -->
           <div
             v-if="msg.p2p"
             class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 space-y-2 min-w-0 w-full max-w-[270px]"
@@ -934,7 +946,8 @@ onUnmounted(() => {
                 <div class="min-w-0">
                   <p class="text-xs font-bold truncate">{{ msg.fileName || (msg.kind === 'video' ? 'Video' : 'File') }}</p>
                   <p class="text-[10px] opacity-80 font-mono-num">
-                    {{ msg.fileSize || formatByteSize(msg.fileBytes || 0) }} · {{ lang === 'fa' ? 'مستقیم P2P' : 'Direct P2P' }}
+                    {{ msg.fileSize || formatByteSize(msg.fileBytes || 0) }} ·
+                    {{ msg.cloudUrl ? (lang === 'fa' ? 'ذخیره ابری (آفلاین)' : 'Cloud ready') : (lang === 'fa' ? 'فایل حجیم' : 'Large file') }}
                   </p>
                 </div>
               </div>
@@ -950,38 +963,100 @@ onUnmounted(() => {
               </a>
             </div>
 
-            <!-- Transfer progress -->
-            <template v-if="getP2PTransfer(msg.id)?.phase === 'connecting' || getP2PTransfer(msg.id)?.phase === 'transferring'">
+            <!-- Cloud upload in progress (sender) -->
+            <template v-if="getCloudUpload(msg.id)?.phase === 'uploading'">
               <div class="space-y-1">
                 <div class="flex items-center justify-between gap-2 text-[10px] font-bold">
                   <span class="flex items-center gap-1.5 min-w-0">
                     <Loader2 class="w-3 h-3 animate-spin shrink-0" />
-                    <span class="truncate">
-                      {{
-                        getP2PTransfer(msg.id)?.phase === 'connecting'
-                          ? (lang === 'fa' ? 'در حال اتصال مستقیم...' : 'Connecting P2P...')
-                          : (getP2PTransfer(msg.id)?.direction === 'send'
-                              ? (lang === 'fa' ? 'در حال ارسال...' : 'Sending...')
-                              : (lang === 'fa' ? 'در حال دریافت...' : 'Receiving...'))
-                      }}
-                    </span>
+                    <span class="truncate">{{ lang === 'fa' ? 'در حال آپلود ابری (برای دریافت آفلاین)...' : 'Uploading to cloud...' }}</span>
                   </span>
-                  <span class="font-mono-num shrink-0">{{ p2pPercent(getP2PTransfer(msg.id)) }}%</span>
+                  <span class="font-mono-num shrink-0">{{ cloudPercent(getCloudUpload(msg.id)) }}%</span>
                 </div>
                 <div class="w-full h-1.5 rounded-full bg-black/15 dark:bg-white/15 overflow-hidden">
                   <div
                     class="h-full rounded-full bg-current transition-all duration-150"
-                    :style="{ width: `${Math.max(3, p2pPercent(getP2PTransfer(msg.id)))}%` }"
+                    :style="{ width: `${Math.max(3, cloudPercent(getCloudUpload(msg.id)))}%` }"
                   />
                 </div>
                 <div class="flex items-center justify-between text-[10px] opacity-80 font-mono-num">
-                  <span>{{ formatByteSize(getP2PTransfer(msg.id)?.bytesDone || 0) }} / {{ formatByteSize(getP2PTransfer(msg.id)?.totalBytes || msg.fileBytes || 0) }}</span>
-                  <span v-if="(getP2PTransfer(msg.id)?.speedBps || 0) > 0">{{ formatByteSize(getP2PTransfer(msg.id)!.speedBps) }}/s</span>
+                  <span>{{ formatByteSize(getCloudUpload(msg.id)?.bytesDone || 0) }} / {{ formatByteSize(getCloudUpload(msg.id)?.totalBytes || msg.fileBytes || 0) }}</span>
+                  <span v-if="(getCloudUpload(msg.id)?.speedBps || 0) > 0">{{ formatByteSize(getCloudUpload(msg.id)!.speedBps) }}/s</span>
                 </div>
                 <button
                   type="button"
                   @click.stop="emit('cancel-p2p', msg.id)"
                   class="w-full py-1.5 rounded-lg bg-black/20 dark:bg-white/20 text-[11px] font-bold hover:opacity-90"
+                >
+                  {{ lang === 'fa' ? 'لغو آپلود' : 'Cancel upload' }}
+                </button>
+              </div>
+            </template>
+
+            <!-- Cloud download ready (works even when sender is offline!) -->
+            <div v-else-if="msg.cloudUrl" class="space-y-1.5">
+              <a
+                :href="msg.cloudUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                @click.stop
+                class="w-full py-2 rounded-lg bg-black/25 dark:bg-white/20 text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-90"
+              >
+                <Download class="w-4 h-4" />
+                <span>{{ msg.kind === 'video' ? (lang === 'fa' ? 'دانلود / مشاهده ویدیو' : 'Download / Watch video') : (lang === 'fa' ? 'دانلود فایل' : 'Download file') }}</span>
+              </a>
+              <p class="text-[10px] opacity-75 leading-relaxed">
+                {{ lang === 'fa' ? 'ذخیره در فضای ابری — حتی در حالت آفلاین فرستنده قابل دانلود است.' : 'Stored in cloud — downloadable anytime, even offline.' }}
+              </p>
+            </div>
+
+            <!-- Cloud upload error or canceled (sender retry) -->
+            <div
+              v-else-if="getCloudUpload(msg.id)?.phase === 'error' || getCloudUpload(msg.id)?.phase === 'canceled'"
+              class="space-y-1.5"
+            >
+              <p class="text-[10px] opacity-90 leading-relaxed">
+                {{
+                  getCloudUpload(msg.id)?.phase === 'canceled'
+                    ? (lang === 'fa' ? 'آپلود ابری لغو شد.' : 'Cloud upload canceled.')
+                    : (lang === 'fa' ? 'آپلود ابری انجام نشد. اینترنت را بررسی کنید یا دوباره تلاش کنید.' : 'Cloud upload failed. Retry or use direct transfer.')
+                }}
+              </p>
+              <button
+                v-if="msg.fromId === currentUser.id && getP2PMediaUrl(msg.id)"
+                type="button"
+                @click.stop="emit('retry-cloud-upload', msg.id)"
+                class="w-full py-1.5 rounded-lg bg-black/20 dark:bg-white/20 text-[11px] font-bold"
+              >
+                {{ lang === 'fa' ? 'تلاش مجدد آپلود ابری' : 'Retry cloud upload' }}
+              </button>
+              <button
+                v-else-if="!getP2PMediaUrl(msg.id)"
+                type="button"
+                @click.stop="emit('request-p2p', msg)"
+                class="w-full py-1.5 rounded-lg bg-black/20 dark:bg-white/20 text-[11px] font-bold"
+              >
+                {{ lang === 'fa' ? 'دریافت مستقیم P2P' : 'Download Direct P2P' }}
+              </button>
+            </div>
+
+            <!-- Direct P2P transfer progress fallback -->
+            <template v-else-if="getP2PTransfer(msg.id)?.phase === 'connecting' || getP2PTransfer(msg.id)?.phase === 'transferring'">
+              <div class="space-y-1">
+                <div class="flex items-center justify-between gap-2 text-[10px] font-bold">
+                  <span class="flex items-center gap-1.5 min-w-0">
+                    <Loader2 class="w-3 h-3 animate-spin shrink-0" />
+                    <span class="truncate">{{ getP2PTransfer(msg.id)?.phase === 'connecting' ? (lang === 'fa' ? 'در حال اتصال مستقیم...' : 'Connecting...') : (lang === 'fa' ? 'در حال انتقال مستقیم...' : 'Transferring...') }}</span>
+                  </span>
+                  <span class="font-mono-num shrink-0">{{ p2pPercent(getP2PTransfer(msg.id)) }}%</span>
+                </div>
+                <div class="w-full h-1.5 rounded-full bg-black/15 dark:bg-white/15 overflow-hidden">
+                  <div class="h-full rounded-full bg-current transition-all duration-150" :style="{ width: `${Math.max(3, p2pPercent(getP2PTransfer(msg.id)))}%` }" />
+                </div>
+                <button
+                  type="button"
+                  @click.stop="emit('cancel-p2p', msg.id)"
+                  class="w-full py-1.5 rounded-lg bg-black/20 dark:bg-white/20 text-[11px] font-bold"
                 >
                   {{ lang === 'fa' ? 'لغو' : 'Cancel' }}
                 </button>
@@ -993,34 +1068,20 @@ onUnmounted(() => {
               {{ lang === 'fa' ? 'فایل مستقیم روی حافظه دستگاه ذخیره شد.' : 'Saved directly to device storage.' }}
             </p>
 
-            <!-- Error notice + retry -->
-            <div v-else-if="getP2PTransfer(msg.id)?.phase === 'error'" class="space-y-1.5">
-              <p class="text-[10px] leading-relaxed opacity-90">{{ p2pErrorText(getP2PTransfer(msg.id)?.error) }}</p>
+            <!-- Receiver waiting for cloud link (or optional direct download) -->
+            <div v-else-if="!getP2PMediaUrl(msg.id)" class="space-y-1.5">
+              <p class="text-[10px] opacity-85 leading-relaxed">
+                {{ lang === 'fa' ? 'در حال آماده‌سازی لینک ابری توسط فرستنده...' : 'Waiting for sender cloud upload to finish...' }}
+              </p>
               <button
-                v-if="!getP2PMediaUrl(msg.id)"
                 type="button"
                 @click.stop="emit('request-p2p', msg)"
-                class="w-full py-1.5 rounded-lg bg-black/20 dark:bg-white/20 text-[11px] font-bold"
+                class="w-full py-1.5 rounded-lg bg-black/20 dark:bg-white/20 text-[11px] font-bold flex items-center justify-center gap-1.5"
               >
-                {{ lang === 'fa' ? 'تلاش مجدد' : 'Retry' }}
+                <Download class="w-3.5 h-3.5" />
+                <span>{{ lang === 'fa' ? 'دریافت مستقیم (اگر فرستنده آنلاین است)' : 'Direct P2P (if sender online)' }}</span>
               </button>
             </div>
-
-            <!-- Receiver download button -->
-            <button
-              v-else-if="!getP2PMediaUrl(msg.id)"
-              type="button"
-              @click.stop="emit('request-p2p', msg)"
-              class="w-full py-2 rounded-lg bg-black/20 dark:bg-white/20 text-xs font-bold flex items-center justify-center gap-1.5 hover:opacity-90"
-            >
-              <Download class="w-4 h-4" />
-              <span>{{ lang === 'fa' ? 'دریافت مستقیم' : 'Download Direct' }}</span>
-            </button>
-
-            <!-- Sender idle hint -->
-            <p v-else-if="msg.fromId === currentUser.id" class="text-[10px] opacity-80 leading-relaxed">
-              {{ lang === 'fa' ? 'آماده ارسال مستقیم بدون محدودیت حجم — هر دو دستگاه باید هم‌زمان آنلاین باشند.' : 'Ready for direct unlimited P2P transfer while both devices stay online.' }}
-            </p>
           </div>
 
           <!-- Chunked media receiving progress -->

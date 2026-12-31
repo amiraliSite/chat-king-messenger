@@ -45,6 +45,7 @@ import {
   saveWallpaperPersistent,
   saveUnreadPersistent,
 } from './services/storage';
+import { cancelCloudUpload, uploadLargeFileToCloud, type CloudUploadProgress } from './services/cloudUpload';
 import { P2PFileTransferEngine, formatByteSize } from './services/p2pTransfer';
 import { VoiceCallEngine } from './services/webrtc';
 import {
@@ -1019,6 +1020,7 @@ const localP2PFiles = new Map<string, File>();
 const p2pMediaUrls = ref<Record<string, string>>({});
 const p2pTransfers = ref<Record<string, P2PTransferState>>({});
 const p2pSavedToDisk = ref<Record<string, boolean>>({});
+const cloudUploads = ref<Record<string, CloudUploadProgress>>({});
 let deletedForMeIds = new Set<string>();
 
 function loadDeletedForMe(userId: string) {
@@ -1093,6 +1095,43 @@ p2pEngine.onFileReceived = (msgId, blob, fileName, savedToDisk) => {
   }
 };
 
+async function startCloudUpload(peerId: string, msgId: string, file: File) {
+  if (!currentUser.value) return;
+  const myId = currentUser.value.id;
+  const isSelf = peerId === myId;
+  try {
+    const downloadUrl = await uploadLargeFileToCloud(msgId, file, (progress) => {
+      cloudUploads.value = { ...cloudUploads.value, [msgId]: progress };
+    });
+    if (!currentUser.value || currentUser.value.id !== myId) return;
+    const list = chatsMap.value[peerId] || [];
+    const idx = list.findIndex((m) => m.id === msgId);
+    if (idx < 0) return;
+    const updated: ChatMessage = { ...list[idx], cloudUrl: downloadUrl };
+    const nextList = [...list];
+    nextList[idx] = updated;
+    chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
+    persistChats();
+
+    const wireMsg = toWireMessage(updated);
+    realtime.publishHistoryMessage(myId, wireMsg);
+    realtime.sendInboxPacket(myId, { type: 'message', message: wireMsg });
+    if (!isSelf) {
+      realtime.publishHistoryMessage(peerId, wireMsg);
+      realtime.sendInboxPacket(peerId, { type: 'message', message: wireMsg });
+    }
+  } catch {
+    // Error / cancel state already emitted into cloudUploads
+  }
+}
+
+function retryCloudUpload(msgId: string) {
+  if (!currentUser.value || !activePeerId.value) return;
+  const file = localP2PFiles.get(msgId);
+  if (!file) return;
+  void startCloudUpload(activePeerId.value, msgId, file);
+}
+
 function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
   if (!currentUser.value || !activePeerId.value) return;
   const peerId = activePeerId.value;
@@ -1150,6 +1189,9 @@ function sendP2PFile(file: File, kind: 'video' | 'file', caption: string) {
       senderProfile: lightProfile,
     });
   }
+
+  // Immediately upload to cloud storage so recipients receive it even when offline
+  void startCloudUpload(peerId, msgId, file);
 }
 
 function requestP2PFile(msg: ChatMessage) {
@@ -1166,6 +1208,7 @@ function requestP2PFile(msg: ChatMessage) {
 }
 
 function cancelP2PTransfer(msgId: string) {
+  cancelCloudUpload(msgId);
   p2pEngine.cancelTransfer(msgId);
 }
 
@@ -1401,6 +1444,7 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
       ...existing,
       ...msg,
       mediaDataUrl: msg.mediaDataUrl || cachedMedia || existing.mediaDataUrl,
+      cloudUrl: msg.cloudUrl || existing.cloudUrl,
       chunked: msg.chunked || existing.chunked,
       chunkCount: msg.chunkCount || existing.chunkCount,
       text: keepExistingEdit ? existing.text : msg.text,
@@ -1913,6 +1957,7 @@ function handleLogout() {
   realtime.disconnect();
   voiceEngine.cleanup();
   p2pEngine.cleanup();
+  for (const id of Object.keys(cloudUploads.value)) cancelCloudUpload(id);
   for (const url of Object.values(p2pMediaUrls.value)) {
     try { URL.revokeObjectURL(url); } catch {}
   }
@@ -1920,6 +1965,7 @@ function handleLogout() {
   p2pMediaUrls.value = {};
   p2pTransfers.value = {};
   p2pSavedToDisk.value = {};
+  cloudUploads.value = {};
   deletedForMeIds = new Set();
   localStorage.removeItem(SESSION_KEY);
   currentUser.value = null;
@@ -2253,6 +2299,7 @@ function handleDeleteMessage(messageId: string, scope: 'me' | 'both' = 'both') {
   const target = list.find((m) => m.id === messageId);
 
   if (target?.p2p) {
+    cancelCloudUpload(messageId);
     p2pEngine.cancelTransfer(messageId);
     revokeP2PUrl(messageId);
   }
@@ -2723,6 +2770,7 @@ onUnmounted(() => {
   realtime.disconnect();
   voiceEngine.cleanup();
   p2pEngine.cleanup();
+  for (const id of Object.keys(cloudUploads.value)) cancelCloudUpload(id);
   for (const url of Object.values(p2pMediaUrls.value)) {
     try { URL.revokeObjectURL(url); } catch {}
   }
@@ -3032,6 +3080,7 @@ onUnmounted(() => {
               :p2p-transfers="p2pTransfers"
               :p2p-media-urls="p2pMediaUrls"
               :p2p-saved-to-disk="p2pSavedToDisk"
+              :cloud-uploads="cloudUploads"
               @back="activePeerId = null"
               @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
@@ -3041,6 +3090,7 @@ onUnmounted(() => {
               @send-p2p-file="sendP2PFile"
               @request-p2p="requestP2PFile"
               @cancel-p2p="cancelP2PTransfer"
+              @retry-cloud-upload="retryCloudUpload"
               @send-game="(gameData) => sendChatMessage('game', 'Tic-Tac-Toe Game', { gameData })"
               @send-location="(lat, lng, caption) => sendChatMessage('location', caption, { latitude: lat, longitude: lng })"
               @start-call="(ctype) => activePeerId && startVoiceCall(activePeerId, ctype)"
