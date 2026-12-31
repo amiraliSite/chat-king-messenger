@@ -9,7 +9,9 @@ import {
   LogOut,
   Moon,
   Palette,
+  RefreshCw,
   Server,
+  ShieldCheck,
   Smartphone,
   Sun,
   Trash2,
@@ -99,6 +101,26 @@ async function updatePassword() {
   });
   newPassword.value = '';
   showToast(t.value.savedToast);
+}
+
+async function clearTemporaryCacheOnly() {
+  try {
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      for (const key of keys) {
+        await caches.delete(key);
+      }
+    }
+    if ('serviceWorker' in navigator) {
+      const registrations = await navigator.serviceWorker.getRegistrations();
+      for (const reg of registrations) {
+        await reg.unregister();
+      }
+    }
+    window.location.reload();
+  } catch {
+    window.location.reload();
+  }
 }
 
 async function onWallpaperPick(event: Event) {
@@ -439,6 +461,29 @@ function patchSettings(partial: Partial<UserSettings>) {
           <span>{{ t.installedBadge }}</span>
         </p>
       </div>
+    </section>
+
+    <!-- Data Safety & Temp Cache Cleaner -->
+    <section class="rounded-3xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+      <h2 class="text-sm font-bold flex items-center gap-2">
+        <ShieldCheck class="w-4 h-4 accent-text" />
+        <span>{{ settings.lang === 'fa' ? 'امنیت و ذخیره اطلاعات' : 'Data Safety & Storage' }}</span>
+      </h2>
+      <p class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+        {{
+          settings.lang === 'fa'
+            ? 'تمام چت‌ها، پروفایل و اطلاعات شما در پایگاه داده دائمی دستگاه (IndexedDB) ذخیره می‌شوند و با پاکسازی کش مرورگر یا به‌روزرسانی اپلیکیشن هرگز پاک نخواهند شد.'
+            : 'All your chats, profile and data are safely stored in persistent local storage (IndexedDB) and will never be lost during cache clears.'
+        }}
+      </p>
+      <button
+        type="button"
+        @click="clearTemporaryCacheOnly"
+        class="w-full min-h-[44px] px-4 rounded-xl bg-slate-100 dark:bg-[#0B0F17] hover:bg-slate-200 dark:hover:bg-slate-800 text-xs font-bold flex items-center justify-center gap-2 transition"
+      >
+        <RefreshCw class="w-4 h-4 text-amber-500" />
+        <span>{{ settings.lang === 'fa' ? 'پاکسازی کش موقت (حفظ کامل چت‌ها)' : 'Clear Temp Cache (Keep All Chats)' }}</span>
+      </button>
     </section>
 
     <!-- Logout -->
