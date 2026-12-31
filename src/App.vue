@@ -11,7 +11,7 @@ import PeoplePane from './components/PeoplePane.vue';
 import SettingsPane from './components/SettingsPane.vue';
 import VoiceCallOverlay from './components/VoiceCallOverlay.vue';
 import { usePWAInstall } from './composables/usePWAInstall';
-import { playUiTone } from './services/crypto';
+import { hashPassword, playUiTone } from './services/crypto';
 import { COPY } from './services/i18n';
 import { ChatKingRealtime } from './services/realtime';
 import {
@@ -195,6 +195,25 @@ function handleAdminDeleteUser(userId: string) {
   directory.value = copy;
   deleteProfilePersistent(userId);
   realtime.deleteUserProfile(userId);
+}
+
+async function handleAdminResetPassword(userId: string, newPassword: string) {
+  const existing = directory.value[userId];
+  if (!existing || newPassword.length < 4) return;
+  const passHash = await hashPassword(newPassword, userId);
+  const updated: UserProfile = {
+    ...existing,
+    passwordHash: passHash,
+    updatedAt: Date.now(),
+  };
+  directory.value = { ...directory.value, [userId]: updated };
+  await saveProfilePersistent(updated);
+  if (currentUser.value?.id === userId) {
+    currentUser.value = updated;
+    realtime.setCurrentProfile(updated);
+  }
+  realtime.publishUserProfile(updated);
+  recordClientTelemetry('password_reset', userId, `بازنشانی رمز @${userId}`);
 }
 
 function handleAdminSendSystemMsg(targetUserId: string, text: string) {
@@ -1822,6 +1841,7 @@ onUnmounted(() => {
     @update-admin-config="handleUpdateAdminConfig"
     @broadcast="handleAdminBroadcast"
     @delete-user="handleAdminDeleteUser"
+    @reset-password="handleAdminResetPassword"
     @send-system-msg="handleAdminSendSystemMsg"
     @delete-audit-entries="handleAdminDeleteAuditEntries"
     @exit-vault="isAdminVaultRoute = false"

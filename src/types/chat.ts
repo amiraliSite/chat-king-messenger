@@ -229,7 +229,7 @@ export const DEFAULT_ADMIN_CONFIG: AdminConfig = {
   lockClearedAt: 0,
 };
 
-export type AuditEventType = 'visit' | 'register' | 'login' | 'admin_fail' | 'call';
+export type AuditEventType = 'visit' | 'register' | 'login' | 'admin_fail' | 'call' | 'password_reset';
 
 export interface AuditEntry {
   eventId: string;

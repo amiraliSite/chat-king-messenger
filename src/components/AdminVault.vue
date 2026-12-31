@@ -12,6 +12,7 @@ import {
   EyeOff,
   FileJson,
   Image as ImageIcon,
+  KeyRound,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -62,6 +63,7 @@ const emit = defineEmits<{
   (e: 'record-audit', entry: AuditEntry): void;
   (e: 'update-admin-config', config: AdminConfig): void;
   (e: 'delete-user', userId: string): void;
+  (e: 'reset-password', userId: string, newPassword: string): void;
   (e: 'send-system-msg', targetUserId: string, text: string): void;
   (e: 'delete-audit-entries', eventIds: string[]): void;
   (e: 'exit-vault'): void;
@@ -81,6 +83,9 @@ const logFilter = ref<'all' | 'auth' | 'visit' | 'call' | 'security'>('all');
 
 const selectedUserId = ref<string | null>(null);
 const sysMsgDraft = ref('');
+const resetPassDraft = ref('');
+const showResetPass = ref(false);
+const resetPassError = ref('');
 const confirmDeleteUserId = ref<string | null>(null);
 const confirmCleanupMode = ref<'7d' | '30d' | 'alerts' | null>(null);
 const toastText = ref('');
@@ -348,6 +353,20 @@ function handleSendSystemMessage() {
   showToast('پیام سیستمی ارسال شد');
 }
 
+function handleResetUserPassword() {
+  if (!selectedUser.value) return;
+  const pwd = resetPassDraft.value.trim();
+  if (pwd.length < 4) {
+    resetPassError.value = 'رمز جدید باید حداقل ۴ کاراکتر باشد.';
+    return;
+  }
+  resetPassError.value = '';
+  emit('reset-password', selectedUser.value.id, pwd);
+  resetPassDraft.value = '';
+  showResetPass.value = false;
+  showToast('رمز عبور جدید کاربر ثبت و همگام‌سازی شد');
+}
+
 function saveBanner() {
   updateConfig(
     {
@@ -409,6 +428,8 @@ function eventLabel(type: AuditEventType): string {
       return 'بازدید و اتصال';
     case 'call':
       return 'تماس صوتی / تصویری';
+    case 'password_reset':
+      return 'بازنشانی رمز عبور توسط مدیر';
     case 'admin_fail':
       return 'هشدار امنیتی (رمز اشتباه)';
   }
@@ -424,6 +445,8 @@ function eventColorClass(type: AuditEventType): string {
       return 'text-sky-400';
     case 'call':
       return 'text-violet-400';
+    case 'password_reset':
+      return 'text-cyan-400';
     case 'admin_fail':
       return 'text-rose-400';
   }
@@ -830,7 +853,7 @@ function exportJsonBackup() {
             <div
               v-for="user in filteredUsers"
               :key="user.id"
-              @click="selectedUserId = user.id; confirmDeleteUserId = null; sysMsgDraft = ''"
+              @click="selectedUserId = user.id; confirmDeleteUserId = null; sysMsgDraft = ''; resetPassDraft = ''; resetPassError = ''; showResetPass = false"
               class="p-3.5 sm:px-5 flex items-center justify-between gap-3 hover:bg-white/[0.03] cursor-pointer transition"
             >
               <div class="flex items-center gap-3 min-w-0">
@@ -1218,14 +1241,14 @@ function exportJsonBackup() {
     <div
       v-if="selectedUser"
       class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-      @click.self="selectedUserId = null; confirmDeleteUserId = null"
+      @click.self="selectedUserId = null; confirmDeleteUserId = null; resetPassDraft = ''; resetPassError = ''; showResetPass = false"
     >
       <div class="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-[#0D131F] border border-white/[0.1] p-5 space-y-4 shadow-2xl">
         <div class="flex items-center justify-between">
           <h3 class="text-sm font-extrabold">جزئیات و مدیریت کاربر</h3>
           <button
             type="button"
-            @click="selectedUserId = null; confirmDeleteUserId = null"
+            @click="selectedUserId = null; confirmDeleteUserId = null; resetPassDraft = ''; resetPassError = ''; showResetPass = false"
             class="w-8 h-8 rounded-xl bg-white/[0.06] flex items-center justify-center text-slate-300 hover:bg-white/[0.12]"
           >
             <X class="w-4 h-4" />
@@ -1309,6 +1332,49 @@ function exportJsonBackup() {
               <span>ارسال</span>
             </button>
           </div>
+        </div>
+
+        <!-- Secure Admin Password Reset (Hash Only) -->
+        <div class="space-y-2 pt-2 border-t border-white/[0.07]">
+          <label class="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+            <KeyRound class="w-3.5 h-3.5 text-cyan-400" />
+            <span>بازنشانی رمز عبور کاربر</span>
+          </label>
+          <p class="text-[10px] text-slate-400 leading-relaxed">
+            رمز قبلی قابل مشاهده نیست. رمز جدید به‌صورت رمزنگاری‌شده (هش یک‌طرفه) جایگزین می‌شود.
+          </p>
+          <div class="flex gap-2">
+            <div class="relative flex-1">
+              <input
+                v-model="resetPassDraft"
+                :type="showResetPass ? 'text' : 'password'"
+                dir="ltr"
+                autocomplete="new-password"
+                placeholder="New password (min 4)"
+                @keydown.enter.prevent="handleResetUserPassword"
+                class="w-full min-h-[40px] ps-3 pe-10 rounded-xl bg-[#070B12] border border-white/[0.08] text-xs font-latin focus:outline-none focus:border-cyan-400/50"
+              />
+              <button
+                type="button"
+                @click="showResetPass = !showResetPass"
+                class="absolute inset-y-0 end-0 w-9 flex items-center justify-center text-slate-400 hover:text-slate-200"
+                aria-label="Toggle password visibility"
+              >
+                <EyeOff v-if="showResetPass" class="w-3.5 h-3.5" />
+                <Eye v-else class="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <button
+              type="button"
+              @click="handleResetUserPassword"
+              :disabled="resetPassDraft.trim().length < 4"
+              class="min-h-[40px] px-3.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-300 font-bold text-xs flex items-center gap-1 disabled:opacity-40 shrink-0"
+            >
+              <KeyRound class="w-3.5 h-3.5" />
+              <span>ثبت</span>
+            </button>
+          </div>
+          <p v-if="resetPassError" class="text-[11px] text-rose-400 font-semibold">{{ resetPassError }}</p>
         </div>
 
         <!-- Moderation Actions -->
