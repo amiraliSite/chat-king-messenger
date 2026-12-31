@@ -144,13 +144,34 @@ export async function loadChatsPersistent(userId: string): Promise<Record<string
   return {};
 }
 
+function clonePlain<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => clonePlain(item)) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v !== undefined) out[k] = clonePlain(v);
+  }
+  return out as T;
+}
+
+function hasLargeMedia(chats: Record<string, ChatMessage[]>): boolean {
+  for (const list of Object.values(chats)) {
+    if (!Array.isArray(list)) continue;
+    for (const m of list) {
+      if (m && m.mediaDataUrl && m.mediaDataUrl.length > 64_000) return true;
+    }
+  }
+  return false;
+}
+
 export async function saveChatsPersistent(userId: string, chats: Record<string, ChatMessage[]>): Promise<void> {
-  const plain = JSON.parse(JSON.stringify(chats));
+  const plain = clonePlain(chats);
   await kvSet(`chats_${userId}`, plain);
+  if (hasLargeMedia(plain)) return;
   try {
-    // Mirror lightweight fallback to localStorage only if it fits
+    // Mirror lightweight fallback to localStorage only when there is no heavy media
     const json = JSON.stringify(plain);
-    if (json.length < 1_800_000) {
+    if (json.length < 1_500_000) {
       localStorage.setItem(`ck_acc_${userId}_chats`, json);
     }
   } catch {

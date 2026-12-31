@@ -31,6 +31,7 @@ import {
   MapPin,
   FileText,
   Loader2,
+  Plus,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
@@ -228,6 +229,7 @@ const replyTarget = ref<ChatMessage | null>(null);
 const editTarget = ref<ChatMessage | null>(null);
 const confirmDeleteChat = ref(false);
 const showTimerMenu = ref(false);
+const showAttachMenu = ref(false);
 const highlightedMsgId = ref<string | null>(null);
 const voiceSpeeds = ref<Record<string, number>>({});
 const audioRefs = new Map<string, HTMLAudioElement>();
@@ -373,7 +375,6 @@ async function copyPeerId() {
     await navigator.clipboard.writeText(`@${props.peerId}`);
     idCopied.value = true;
     if (copyTimer) window.clearTimeout(copyTimer);
-  if (clockTickTimer) window.clearInterval(clockTickTimer);
     copyTimer = window.setTimeout(() => { idCopied.value = false; }, 1800);
   } catch {
     // ignore
@@ -393,7 +394,7 @@ let lastTypingSentAt = 0;
 
 
 
-watch(() => props.peerId, () => { stopTypingNow(); mediaError.value = ''; replyTarget.value = null; editTarget.value = null; confirmDeleteChat.value = false; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showTimerMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
+watch(() => props.peerId, () => { stopTypingNow(); mediaError.value = ''; replyTarget.value = null; editTarget.value = null; confirmDeleteChat.value = false; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showTimerMenu.value = false; showAttachMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
 
 watch(
   () => [props.peerId, props.messages.length],
@@ -592,6 +593,8 @@ async function toggleRecording() {
 
 onUnmounted(() => {
   stopTypingNow();
+  if (clockTickTimer) window.clearInterval(clockTickTimer);
+  if (copyTimer) window.clearTimeout(copyTimer);
   if (recordTimer) window.clearInterval(recordTimer);
   if (typingDebounce) window.clearTimeout(typingDebounce);
   if (mediaRecorder && mediaRecorder.state === 'recording') {
@@ -602,7 +605,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="relative flex flex-col h-full bg-slate-100/70 dark:bg-[#080C14] ck-royal-glow overflow-hidden">
+  <div class="relative flex flex-col h-full w-full max-w-full bg-slate-100/70 dark:bg-[#080C14] ck-royal-glow overflow-hidden">
     <!-- Custom Chat Wallpaper Layer -->
     <div
       v-if="wallpaperUrl"
@@ -615,12 +618,12 @@ onUnmounted(() => {
       :style="{ backgroundColor: `rgba(8, 12, 20, ${(wallpaperDim ?? 35) / 100})` }"
     />
     <!-- Top Conversation Header -->
-    <header class="relative z-20 shrink-0 h-14 px-3 sm:px-4 bg-white/90 dark:bg-[#131A26]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
-      <div class="flex items-center gap-2.5 min-w-0">
+    <header class="relative z-20 shrink-0 h-14 px-2 sm:px-4 bg-white/90 dark:bg-[#131A26]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-1.5 sm:gap-3 w-full max-w-full">
+      <div class="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1">
         <button
           type="button"
           @click="emit('back')"
-          class="md:hidden min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center hover:bg-slate-100 dark:hover:bg-white/5"
+          class="md:hidden min-w-[34px] min-h-[34px] rounded-xl flex items-center justify-center hover:bg-slate-100 dark:hover:bg-white/5 shrink-0"
           aria-label="Back"
         >
           <ArrowRight v-if="lang === 'fa'" class="w-5 h-5" />
@@ -630,7 +633,7 @@ onUnmounted(() => {
         <button
           type="button"
           @click="openPeerProfile"
-          class="flex items-center gap-2.5 min-w-0 text-start rounded-xl px-1 py-0.5 -mx-1 transition"
+          class="flex items-center gap-2 min-w-0 flex-1 text-start rounded-xl px-1 py-0.5 transition"
           :class="!isSaved ? 'hover:bg-slate-100/80 dark:hover:bg-white/5 active:scale-[0.99] cursor-pointer' : 'cursor-default'"
           :aria-label="!isSaved ? t.profileInfoTitle : peerName"
         >
@@ -643,7 +646,7 @@ onUnmounted(() => {
             :online="!!presence?.online"
           />
 
-          <div class="min-w-0">
+          <div class="min-w-0 flex-1">
             <p class="text-sm font-bold truncate flex items-center gap-1"><span class="truncate">{{ peerName }}</span><VerifiedBadge v-if="isSystem" badge="admin" size="xs" /><VerifiedBadge v-else-if="!isSaved" :badge="peerBadge" size="xs" /></p>
             <p
               class="text-[11px] truncate"
@@ -667,12 +670,12 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <div class="flex items-center gap-1.5 shrink-0">
+      <div class="flex items-center gap-1 sm:gap-1.5 shrink-0">
         <!-- Pin Chat Button -->
         <button
           type="button"
           @click.stop="emit('toggle-pin-chat')"
-          class="min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center transition"
+          class="min-w-[34px] min-h-[34px] sm:min-w-[38px] sm:min-h-[38px] rounded-xl flex items-center justify-center transition"
           :class="isChatPinned ? 'accent-soft-bg accent-text' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10'"
           :aria-label="isChatPinned ? t.unpinChatBtn : t.pinChatBtn"
           :title="isChatPinned ? t.unpinChatBtn : t.pinChatBtn"
@@ -686,7 +689,7 @@ onUnmounted(() => {
           v-if="messages.length > 0"
           type="button"
           @click.stop="showWallpaperMenu = false; confirmDeleteChat = true"
-          class="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-rose-500/10 hover:text-rose-500 transition"
+          class="min-w-[34px] min-h-[34px] sm:min-w-[40px] sm:min-h-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-rose-500/10 hover:text-rose-500 transition"
           :aria-label="t.deleteChatBtn"
           :title="t.deleteChatBtn"
         >
@@ -698,7 +701,7 @@ onUnmounted(() => {
           <button
             type="button"
             @click.stop="showWallpaperMenu = !showWallpaperMenu"
-            class="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition"
+            class="min-w-[34px] min-h-[34px] sm:min-w-[40px] sm:min-h-[40px] rounded-xl flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 transition"
             :aria-label="t.wallpaperPick"
             :title="t.wallpaperPick"
           >
@@ -707,7 +710,7 @@ onUnmounted(() => {
           <div
             v-if="showWallpaperMenu"
             @click.stop
-            class="absolute end-0 top-12 w-60 rounded-2xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-700 shadow-2xl p-3.5 space-y-3 z-40"
+            class="absolute end-0 top-12 w-60 max-w-[calc(100vw-2rem)] rounded-2xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-700 shadow-2xl p-3.5 space-y-3 z-40"
           >
             <p class="text-xs font-extrabold">{{ t.wallpaperSection }}</p>
             <label class="w-full min-h-[40px] px-3 rounded-xl accent-bg text-xs font-bold flex items-center justify-center gap-2 cursor-pointer hover:opacity-95">
@@ -744,7 +747,7 @@ onUnmounted(() => {
           v-if="!isSaved && !isSystem && canChat && videoCallsEnabled !== false"
           type="button"
           @click="emit('start-call', 'video')"
-          class="min-w-[38px] min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
+          class="min-w-[34px] min-h-[34px] sm:min-w-[38px] sm:min-h-[40px] sm:px-3 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center justify-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
           :aria-label="t.videoCall"
           :title="t.videoCall"
         >
@@ -755,7 +758,7 @@ onUnmounted(() => {
           v-if="!isSaved && !isSystem && canChat && callsEnabled !== false"
           type="button"
           @click="emit('start-call', 'audio')"
-          class="min-w-[38px] min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
+          class="min-w-[34px] min-h-[34px] sm:min-w-[38px] sm:min-h-[40px] sm:px-3 rounded-xl accent-soft-bg accent-text font-bold text-xs flex items-center justify-center gap-1.5 hover:opacity-90 active:scale-95 transition shrink-0"
           :aria-label="t.voiceCall"
           :title="t.voiceCall"
         >
@@ -795,7 +798,7 @@ onUnmounted(() => {
     </div>
 
     <!-- Message Stream -->
-    <div ref="scrollArea" class="relative z-10 flex-1 overflow-y-auto p-3 sm:p-5 space-y-3" @click="activeMenuMsgId = null; showWallpaperMenu = false; showTimerMenu = false">
+    <div ref="scrollArea" class="relative z-10 flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-5 space-y-3" @click="activeMenuMsgId = null; showWallpaperMenu = false; showTimerMenu = false; showAttachMenu = false">
       <div v-if="messages.length === 0" class="h-full flex flex-col items-center justify-center text-center px-6 py-12">
         <AvatarBadge :name="peerName" :avatar="peerAvatar" size="xl" :is-saved="isSaved" />
         <p class="text-base font-bold mt-4" :class="wallpaperUrl ? 'text-white drop-shadow' : ''">{{ peerName }}</p>
@@ -851,7 +854,7 @@ onUnmounted(() => {
           <!-- Chunked media receiving progress -->
           <div
             v-if="isMediaDownloading(msg)"
-            class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 min-w-[220px] space-y-2"
+            class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 min-w-0 w-full max-w-[260px] space-y-2"
           >
             <div class="flex items-center justify-between gap-2 text-xs font-bold">
               <span class="flex items-center gap-2 min-w-0">
@@ -869,7 +872,7 @@ onUnmounted(() => {
           </div>
 
           <!-- File attachment -->
-          <div v-else-if="msg.kind === 'file' && msg.mediaDataUrl" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 flex items-center justify-between gap-3 min-w-[220px]">
+          <div v-else-if="msg.kind === 'file' && msg.mediaDataUrl" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 flex items-center justify-between gap-2.5 min-w-0 w-full max-w-[260px]">
             <div class="flex items-center gap-2.5 min-w-0">
               <FileText class="w-6 h-6 shrink-0 accent-text" />
               <div class="min-w-0">
@@ -883,7 +886,7 @@ onUnmounted(() => {
           </div>
 
           <!-- Tic-Tac-Toe Game attachment -->
-          <div v-if="msg.kind === 'game' && msg.gameData" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 text-center space-y-2 min-w-[220px]">
+          <div v-if="msg.kind === 'game' && msg.gameData" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 text-center space-y-2 min-w-0 w-full max-w-[240px]">
             <p class="text-xs font-bold">بازی دوز (Tic-Tac-Toe)</p>
             <div class="grid grid-cols-3 gap-1.5 max-w-[180px] mx-auto">
               <button
@@ -902,7 +905,7 @@ onUnmounted(() => {
           </div>
 
           <!-- Location attachment -->
-          <div v-if="msg.kind === 'location' && msg.latitude && msg.longitude" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 space-y-2 min-w-[220px]">
+          <div v-if="msg.kind === 'location' && msg.latitude && msg.longitude" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 space-y-2 min-w-0 w-full max-w-[260px]">
             <div class="flex items-center gap-2 text-xs font-bold">
               <MapPin class="w-4 h-4 accent-text shrink-0" />
               <span>موقعیت مکانی (Location)</span>
@@ -922,7 +925,7 @@ onUnmounted(() => {
             v-if="msg.kind === 'image' && msg.mediaDataUrl"
             :src="msg.mediaDataUrl"
             alt="Chat photo"
-            class="rounded-xl max-h-64 w-auto object-cover mb-1.5"
+            class="rounded-xl max-h-64 max-w-full w-auto object-cover mb-1.5"
           />
           <!-- Video attachment -->
           <video
@@ -930,16 +933,16 @@ onUnmounted(() => {
             :src="msg.mediaDataUrl"
             controls
             playsinline
-            class="rounded-xl max-h-72 w-full object-cover mb-1.5 bg-black"
+            class="rounded-xl max-h-72 w-full max-w-full object-cover mb-1.5 bg-black"
           />
 
           <!-- Voice attachment with 1x / 1.5x / 2x speed control -->
-          <div v-if="msg.kind === 'voice' && msg.mediaDataUrl" class="flex items-center gap-2 py-1 min-w-[220px]">
-            <audio :ref="(el) => setAudioEl(msg.id, el)" :src="msg.mediaDataUrl" controls class="h-8 max-w-[205px]" />
+          <div v-if="msg.kind === 'voice' && msg.mediaDataUrl" class="flex items-center gap-1.5 py-1 min-w-0 w-full max-w-[260px]">
+            <audio :ref="(el) => setAudioEl(msg.id, el)" :src="msg.mediaDataUrl" controls class="h-8 flex-1 min-w-0 max-w-[190px]" />
             <button
               type="button"
               @click.stop="cycleVoiceSpeed(msg.id)"
-              class="min-w-[34px] h-7 px-1.5 rounded-lg bg-black/15 dark:bg-white/15 text-[10px] font-mono-num font-bold shrink-0 hover:opacity-90"
+              class="min-w-[32px] h-7 px-1 rounded-lg bg-black/15 dark:bg-white/15 text-[10px] font-mono-num font-bold shrink-0 hover:opacity-90"
               aria-label="Playback speed"
             >
               {{ voiceSpeeds[msg.id] || 1 }}x
@@ -952,7 +955,7 @@ onUnmounted(() => {
           <!-- Sender chunked upload progress indicator -->
           <div
             v-if="isMediaUploading(msg)"
-            class="mb-1.5 px-2.5 py-1.5 rounded-lg bg-black/15 dark:bg-white/10 space-y-1 min-w-[180px]"
+            class="mb-1.5 px-2.5 py-1.5 rounded-lg bg-black/15 dark:bg-white/10 space-y-1 min-w-0 w-full max-w-[240px]"
           >
             <div class="flex items-center justify-between gap-2 text-[10px] font-bold opacity-95">
               <span class="flex items-center gap-1.5">
@@ -1188,89 +1191,139 @@ onUnmounted(() => {
     >
       {{ lang === 'fa' ? 'این کانال پیام رسمی مدیریت است (فقط خواندنی).' : 'Official read-only admin announcement channel.' }}
     </div>
-    <form
-      v-else
-      @submit.prevent="submitText"
-      class="relative z-20 shrink-0 p-2.5 sm:p-3 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 pb-safe"
+    <!-- Mobile-safe Attach Tray (File / Location / Game / Timer) -->
+    <div
+      v-if="showAttachMenu && canChat && !isSystem && !isRecording"
+      @click.stop
+      class="relative z-30 shrink-0 px-2.5 pt-2.5 pb-2 bg-white/98 dark:bg-[#131A26] border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 gap-2 w-full max-w-full"
     >
+      <label
+        v-if="mediaEnabled !== false"
+        class="flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200 text-[10px] font-bold cursor-pointer active:scale-95 transition"
+      >
+        <Paperclip class="w-4 h-4 accent-text" />
+        <span class="truncate max-w-full">{{ lang === 'fa' ? 'فایل' : 'File' }}</span>
+        <input type="file" class="hidden" @change="(ev) => { showAttachMenu = false; handleFilePick(ev); }" />
+      </label>
+      <button
+        type="button"
+        @click="showAttachMenu = false; sendCurrentLocation()"
+        class="flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200 text-[10px] font-bold active:scale-95 transition"
+      >
+        <MapPin class="w-4 h-4 accent-text" />
+        <span class="truncate max-w-full">{{ lang === 'fa' ? 'لوکیشن' : 'Location' }}</span>
+      </button>
+      <button
+        type="button"
+        @click="showAttachMenu = false; sendNewGame()"
+        class="flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200 text-[10px] font-bold active:scale-95 transition"
+      >
+        <Gamepad2 class="w-4 h-4 accent-text" />
+        <span class="truncate max-w-full">{{ lang === 'fa' ? 'بازی دوز' : 'Game' }}</span>
+      </button>
+      <button
+        type="button"
+        @click="showAttachMenu = false; showTimerMenu = !showTimerMenu"
+        class="flex flex-col items-center justify-center gap-1 py-2 px-1 rounded-xl text-[10px] font-bold active:scale-95 transition"
+        :class="timerSec ? 'accent-soft-bg accent-text' : 'bg-slate-100 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200'"
+      >
+        <Timer class="w-4 h-4 accent-text" />
+        <span class="truncate max-w-full">{{ activeTimerShort || (lang === 'fa' ? 'زمان‌سنج' : 'Timer') }}</span>
+      </button>
+    </div>
 
-      <!-- File Picker -->
+    <!-- Disappearing Timer Popover (shared by mobile tray & desktop icon) -->
+    <div
+      v-if="showTimerMenu && canChat && !isSystem"
+      @click.stop
+      class="relative z-30 shrink-0 px-2.5 pt-2 pb-1 bg-white/98 dark:bg-[#131A26] border-t border-slate-200 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto w-full max-w-full"
+    >
+      <Timer class="w-4 h-4 accent-text shrink-0" />
+      <button
+        v-for="opt in timerOptions"
+        :key="opt.sec"
+        type="button"
+        @click="emit('set-timer', opt.sec); showTimerMenu = false"
+        class="shrink-0 min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold transition"
+        :class="(timerSec || 0) === opt.sec ? 'accent-bg' : 'bg-slate-100 dark:bg-[#0B0F17] text-slate-600 dark:text-slate-300'"
+      >
+        {{ opt.label }}
+      </button>
+    </div>
+
+    <form
+      v-if="canChat && !isSystem"
+      @submit.prevent="submitText"
+      class="relative z-20 shrink-0 p-2 sm:p-3 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center gap-1.5 sm:gap-2 pb-safe w-full max-w-full overflow-hidden"
+    >
+      <!-- Mobile '+' Attach Toggle -->
+      <button
+        v-if="!isRecording"
+        type="button"
+        @click.stop="showTimerMenu = false; showAttachMenu = !showAttachMenu"
+        class="sm:hidden min-w-[38px] min-h-[42px] rounded-xl flex items-center justify-center transition shrink-0"
+        :class="showAttachMenu ? 'accent-soft-bg accent-text' : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5'"
+        :aria-label="lang === 'fa' ? 'افزودن پیوست' : 'Attachments'"
+      >
+        <Plus class="w-5 h-5 transition-transform" :class="showAttachMenu ? 'rotate-45' : ''" />
+      </button>
+
+      <!-- Desktop Inline Attachment Buttons -->
       <label
         v-if="!isRecording && mediaEnabled !== false"
-        class="min-w-[36px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0"
+        class="hidden sm:flex min-w-[36px] min-h-[42px] rounded-xl items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0"
         title="ارسال سند یا فایل"
       >
         <Paperclip class="w-4 h-4" />
         <input type="file" class="hidden" @change="handleFilePick" />
       </label>
 
-      <!-- Mini Game Button -->
       <button
         v-if="!isRecording"
         type="button"
         @click="sendNewGame"
-        class="min-w-[36px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 shrink-0"
+        class="hidden sm:flex min-w-[36px] min-h-[42px] rounded-xl items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 shrink-0"
         title="شروع بازی دوز"
       >
         <Gamepad2 class="w-4 h-4" />
       </button>
 
-      <!-- Location Button -->
       <button
         v-if="!isRecording"
         type="button"
         @click="sendCurrentLocation"
-        class="min-w-[36px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 shrink-0"
+        class="hidden sm:flex min-w-[36px] min-h-[42px] rounded-xl items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 shrink-0"
         title="ارسال لوکیشن"
       >
         <MapPin class="w-4 h-4" />
       </button>
 
-      <!-- Photo Upload (hidden while recording to keep mobile bar roomy) -->
+      <!-- Quick Photo / Video Upload (always accessible on mobile & desktop) -->
       <label
         v-if="!isRecording && mediaEnabled !== false"
-        class="min-w-[40px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0"
+        class="min-w-[38px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0"
         title="ارسال عکس یا ویدیو"
       >
         <ImageIcon class="w-5 h-5" />
         <input type="file" accept="image/*,video/*" class="hidden" @change="handleMediaPick" />
       </label>
 
-      <!-- Disappearing Message Timer Picker -->
-      <div v-if="!isRecording" class="relative shrink-0">
-        <button
-          type="button"
-          @click.stop="showTimerMenu = !showTimerMenu"
-          class="min-w-[40px] min-h-[42px] px-1 rounded-xl flex items-center justify-center gap-0.5 transition"
-          :class="timerSec ? 'accent-soft-bg accent-text font-bold' : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5'"
-          :aria-label="t.timerLabel"
-          :title="t.timerLabel"
-        >
-          <Timer class="w-4 h-4" />
-          <span v-if="activeTimerShort" class="text-[9px] font-mono-num">{{ activeTimerShort }}</span>
-        </button>
-        <div
-          v-if="showTimerMenu"
-          @click.stop
-          class="absolute bottom-14 start-0 w-44 rounded-2xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-slate-700 shadow-2xl p-2 space-y-1 z-40"
-        >
-          <p class="text-[10px] font-extrabold text-slate-400 px-2 pt-1 pb-0.5">{{ t.timerLabel }}</p>
-          <button
-            v-for="opt in timerOptions"
-            :key="opt.sec"
-            type="button"
-            @click="emit('set-timer', opt.sec); showTimerMenu = false"
-            class="w-full min-h-[36px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition"
-            :class="(timerSec || 0) === opt.sec ? 'accent-bg' : 'hover:bg-slate-100 dark:hover:bg-white/10'"
-          >
-            <span>{{ opt.label }}</span>
-            <Check v-if="(timerSec || 0) === opt.sec" class="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
+      <!-- Desktop Disappearing Timer Button -->
+      <button
+        v-if="!isRecording"
+        type="button"
+        @click.stop="showAttachMenu = false; showTimerMenu = !showTimerMenu"
+        class="hidden sm:flex min-w-[38px] min-h-[42px] px-1 rounded-xl items-center justify-center gap-0.5 transition shrink-0"
+        :class="timerSec ? 'accent-soft-bg accent-text font-bold' : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5'"
+        :aria-label="t.timerLabel"
+        :title="t.timerLabel"
+      >
+        <Timer class="w-4 h-4" />
+        <span v-if="activeTimerShort" class="text-[9px] font-mono-num">{{ activeTimerShort }}</span>
+      </button>
 
       <!-- Input OR Recording Timer with Cancel Button -->
-      <div v-if="isRecording" class="flex-1 min-h-[44px] px-3 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-between gap-2">
+      <div v-if="isRecording" class="flex-1 min-w-0 min-h-[42px] px-2.5 sm:px-3 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-between gap-2">
         <span class="text-xs font-bold flex items-center gap-2 min-w-0 truncate">
           <span class="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
           <span class="font-mono-num">{{ formatDuration(recordSec) }}</span>
@@ -1288,17 +1341,18 @@ onUnmounted(() => {
         v-else
         v-model="draftText"
         @input="onDraftInput"
+        @focus="showAttachMenu = false; showTimerMenu = false"
         @blur="stopTypingNow"
         type="text"
         :placeholder="t.typeMessage"
-        class="flex-1 min-h-[44px] px-3.5 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/40"
+        class="flex-1 min-w-0 w-full min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/40"
       />
 
       <!-- Send Text OR Voice Note -->
       <button
         v-if="(draftText.trim().length > 0 && !isRecording) || (voiceEnabled === false && !isRecording)"
         type="submit"
-        class="min-w-[44px] min-h-[44px] rounded-xl accent-bg flex items-center justify-center shrink-0 hover:opacity-90 active:scale-95 transition"
+        class="min-w-[42px] min-h-[42px] rounded-xl accent-bg flex items-center justify-center shrink-0 hover:opacity-90 active:scale-95 transition"
         aria-label="Send message"
       >
         <Check v-if="editTarget" class="w-5 h-5" />
@@ -1308,7 +1362,7 @@ onUnmounted(() => {
         v-else-if="voiceEnabled !== false"
         type="button"
         @click="toggleRecording"
-        class="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center shrink-0 transition"
+        class="min-w-[42px] min-h-[42px] rounded-xl flex items-center justify-center shrink-0 transition"
         :class="isRecording ? 'bg-rose-500 text-white' : 'accent-soft-bg accent-text hover:opacity-90'"
         :aria-label="isRecording ? t.stopVoice : t.recordVoice"
       >

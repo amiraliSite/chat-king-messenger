@@ -765,10 +765,27 @@ async function loadAccountData(userId: string) {
   }
 }
 
-function persistChats() {
+let persistChatsTimer: number | null = null;
+
+function flushPersistChatsNow() {
+  if (persistChatsTimer) {
+    window.clearTimeout(persistChatsTimer);
+    persistChatsTimer = null;
+  }
   if (!currentUser.value) return;
   saveChatsPersistent(currentUser.value.id, chatsMap.value);
   saveUnreadPersistent(currentUser.value.id, unreadMap.value);
+}
+
+function persistChats() {
+  if (!currentUser.value) return;
+  if (persistChatsTimer) window.clearTimeout(persistChatsTimer);
+  persistChatsTimer = window.setTimeout(() => {
+    persistChatsTimer = null;
+    if (!currentUser.value) return;
+    saveChatsPersistent(currentUser.value.id, chatsMap.value);
+    saveUnreadPersistent(currentUser.value.id, unreadMap.value);
+  }, 250);
 }
 
 function persistPublic() {
@@ -1932,6 +1949,7 @@ onMounted(async () => {
   // Hydrate persistent profiles, public messages, and audit entries from IndexedDB
   document.addEventListener('visibilitychange', handleForegroundVisibility);
   window.addEventListener('focus', handleForegroundVisibility);
+  window.addEventListener('pagehide', flushPersistChatsNow);
 
   try {
     dismissedBannerKey.value = localStorage.getItem('ck_dismissed_banner_v1') || '';
@@ -1977,6 +1995,8 @@ onUnmounted(() => {
   window.removeEventListener('hashchange', checkSecretRoute);
   document.removeEventListener('visibilitychange', handleForegroundVisibility);
   window.removeEventListener('focus', handleForegroundVisibility);
+  window.removeEventListener('pagehide', flushPersistChatsNow);
+  flushPersistChatsNow();
   realtime.disconnect();
   voiceEngine.cleanup();
   if (presenceTickTimer) window.clearInterval(presenceTickTimer);

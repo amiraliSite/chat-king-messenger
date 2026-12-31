@@ -167,11 +167,11 @@ function getPreview(conv: ConversationSummary): string {
           type="text"
           dir="ltr"
           :placeholder="t.addByIdPh"
-          class="flex-1 min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-700 text-xs font-latin focus:outline-none"
+          class="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-700 text-xs font-latin focus:outline-none"
         />
         <button
           type="submit"
-          class="min-h-[40px] px-3 rounded-xl accent-soft-bg accent-text text-xs font-bold whitespace-nowrap"
+          class="shrink-0 min-h-[40px] px-3 rounded-xl accent-soft-bg accent-text text-xs font-bold whitespace-nowrap"
         >
           {{ t.startChatBtn }}
         </button>
