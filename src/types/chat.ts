@@ -23,7 +23,7 @@ export interface PresenceInfo {
   lastSeen: number;
 }
 
-export type MessageKind = 'text' | 'voice' | 'image' | 'video';
+export type MessageKind = 'text' | 'voice' | 'image' | 'video' | 'file' | 'game' | 'location';
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'seen';
 
 export interface ChatMessage {
@@ -45,6 +45,16 @@ export interface ChatMessage {
   pinned?: boolean;
   ttlSec?: number;
   expiresAt?: number;
+  fileName?: string;
+  fileSize?: string;
+  gameData?: {
+    board: (string | null)[];
+    turn: string;
+    status: 'playing' | 'draw' | 'won';
+    winner?: string;
+  };
+  latitude?: number;
+  longitude?: number;
   status: MessageStatus;
 }
 

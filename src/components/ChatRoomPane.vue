@@ -26,6 +26,10 @@ import {
   Timer,
   UserPlus,
   Video,
+  Paperclip,
+  Gamepad2,
+  MapPin,
+  FileText,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
@@ -60,6 +64,9 @@ const emit = defineEmits<{
   (e: 'send-voice', dataUrl: string, durationSec: number): void;
   (e: 'send-image', dataUrl: string, caption: string): void;
   (e: 'send-video', dataUrl: string, caption: string): void;
+  (e: 'send-file', dataUrl: string, fileName: string, fileSize: string, caption: string): void;
+  (e: 'send-game', gameData: any): void;
+  (e: 'send-location', lat: number, lng: number, caption: string): void;
   (e: 'start-call', callType: 'audio' | 'video'): void;
   (e: 'open-peer', peerId: string): void;
   (e: 'typing', isTyping: boolean): void;
@@ -77,6 +84,88 @@ const emit = defineEmits<{
   (e: 'reject-block'): void;
   (e: 'unblock'): void;
 }>();
+
+
+function handleFilePick(e: Event) {
+  const target = e.target as HTMLInputElement;
+  const file = target.files?.[0];
+  if (!file) return;
+  target.value = '';
+  if (file.size > 50 * 1024 * 1024) {
+    alert(props.lang === 'fa' ? 'حجم فایل نباید بیشتر از ۵۰ مگابایت باشد.' : 'File size cannot exceed 50MB.');
+    return;
+  }
+  const sizeMb = (file.size / (1024 * 1024)).toFixed(1) + ' MB';
+  const reader = new FileReader();
+  reader.onload = () => {
+    emit('send-file', reader.result as string, file.name, sizeMb, draftText.value.trim());
+    draftText.value = '';
+  };
+  reader.readAsDataURL(file);
+}
+
+function sendNewGame() {
+  const gameData = {
+    board: Array(9).fill(null),
+    turn: props.currentUser.id,
+    status: 'playing' as const,
+  };
+  emit('send-game', gameData);
+}
+
+function makeGameMove(msg: ChatMessage, index: number) {
+  if (!msg.gameData || msg.gameData.status !== 'playing') return;
+  if (msg.gameData.board[index] !== null) return;
+  const isMyTurn = msg.gameData.turn === props.currentUser.id;
+  if (!isMyTurn) return;
+
+  const nextBoard = [...msg.gameData.board];
+  const symbol = props.currentUser.id; // or X/O
+  nextBoard[index] = symbol;
+
+  // check win or draw
+  const lines = [
+    [0,1,2], [3,4,5], [6,7,8],
+    [0,3,6], [1,4,7], [2,5,8],
+    [0,4,8], [2,4,6]
+  ];
+  let winner: string | undefined = undefined;
+  for (const [a, b, c] of lines) {
+    if (nextBoard[a] && nextBoard[a] === nextBoard[b] && nextBoard[a] === nextBoard[c]) {
+      winner = nextBoard[a];
+      break;
+    }
+  }
+  const isDraw = !winner && nextBoard.every((cell) => cell !== null);
+  const nextStatus = winner ? 'won' : isDraw ? 'draw' : 'playing';
+  const nextTurn = nextBoard.filter(Boolean).length % 2 === 0 ? props.currentUser.id : (msg.fromId === props.currentUser.id ? props.peerId : msg.fromId);
+
+  const updatedGame = {
+    ...msg.gameData,
+    board: nextBoard,
+    turn: nextTurn,
+    status: nextStatus,
+    winner,
+  };
+  // Emit edit or reaction or game update
+  emit('edit-msg', msg.id, JSON.stringify(updatedGame)); // stored in text or gameData
+}
+
+function sendCurrentLocation() {
+  if (!navigator.geolocation) {
+    alert(props.lang === 'fa' ? 'مرورگر شما از لوکیشن پشتیبانی نمی‌کند.' : 'Geolocation not supported.');
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      emit('send-location', pos.coords.latitude, pos.coords.longitude, draftText.value.trim());
+      draftText.value = '';
+    },
+    () => {
+      alert(props.lang === 'fa' ? 'دسترسی به موقعیت مکانی داده نشد.' : 'Location permission denied.');
+    }
+  );
+}
 
 const t = computed(() => COPY[props.lang]);
 const isSaved = computed(() => props.peerId === props.currentUser.id);
@@ -706,6 +795,56 @@ onUnmounted(() => {
             {{ msg.replyPreview }}
           </div>
 
+
+          <!-- File attachment -->
+          <div v-if="msg.kind === 'file' && msg.mediaDataUrl" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 flex items-center justify-between gap-3 min-w-[220px]">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <FileText class="w-6 h-6 shrink-0 accent-text" />
+              <div class="min-w-0">
+                <p class="text-xs font-bold truncate">{{ msg.fileName || 'Document' }}</p>
+                <p class="text-[10px] opacity-75">{{ msg.fileSize || 'File' }}</p>
+              </div>
+            </div>
+            <a :href="msg.mediaDataUrl" :download="msg.fileName || 'file'" class="p-2 rounded-lg accent-bg text-xs font-bold flex items-center justify-center shrink-0">
+              <Download class="w-4 h-4" />
+            </a>
+          </div>
+
+          <!-- Tic-Tac-Toe Game attachment -->
+          <div v-if="msg.kind === 'game' && msg.gameData" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 text-center space-y-2 min-w-[220px]">
+            <p class="text-xs font-bold">بازی دوز (Tic-Tac-Toe)</p>
+            <div class="grid grid-cols-3 gap-1.5 max-w-[180px] mx-auto">
+              <button
+                v-for="(cell, idx) in msg.gameData.board"
+                :key="idx"
+                type="button"
+                @click="makeGameMove(msg, idx)"
+                class="w-12 h-12 rounded-lg bg-white/20 dark:bg-black/30 font-extrabold text-base flex items-center justify-center hover:bg-white/30 transition"
+              >
+                {{ cell === currentUser.id ? '✕' : cell ? '◯' : '' }}
+              </button>
+            </div>
+            <p class="text-[10px] font-semibold opacity-90">
+              {{ msg.gameData.status === 'won' ? (msg.gameData.winner === currentUser.id ? 'شما برنده شدید! 🎉' : 'طرف مقابل برنده شد!') : msg.gameData.status === 'draw' ? 'بازی مساوی شد!' : (msg.gameData.turn === currentUser.id ? 'نوبت شماست' : 'نوبت حریف...') }}
+            </p>
+          </div>
+
+          <!-- Location attachment -->
+          <div v-if="msg.kind === 'location' && msg.latitude && msg.longitude" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 space-y-2 min-w-[220px]">
+            <div class="flex items-center gap-2 text-xs font-bold">
+              <MapPin class="w-4 h-4 accent-text shrink-0" />
+              <span>موقعیت مکانی (Location)</span>
+            </div>
+            <a
+              :href="`https://maps.google.com/?q=${msg.latitude},${msg.longitude}`"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="block text-center py-2 rounded-lg accent-bg text-xs font-bold"
+            >
+              مشاهده روی نقشه گوگل
+            </a>
+          </div>
+
           <!-- Image attachment -->
           <img
             v-if="msg.kind === 'image' && msg.mediaDataUrl"
@@ -957,6 +1096,39 @@ onUnmounted(() => {
       @submit.prevent="submitText"
       class="relative z-20 shrink-0 p-2.5 sm:p-3 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 pb-safe"
     >
+
+      <!-- File Picker -->
+      <label
+        v-if="!isRecording && mediaEnabled !== false"
+        class="min-w-[36px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer shrink-0"
+        title="ارسال سند یا فایل"
+      >
+        <Paperclip class="w-4 h-4" />
+        <input type="file" class="hidden" @change="handleFilePick" />
+      </label>
+
+      <!-- Mini Game Button -->
+      <button
+        v-if="!isRecording"
+        type="button"
+        @click="sendNewGame"
+        class="min-w-[36px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 shrink-0"
+        title="شروع بازی دوز"
+      >
+        <Gamepad2 class="w-4 h-4" />
+      </button>
+
+      <!-- Location Button -->
+      <button
+        v-if="!isRecording"
+        type="button"
+        @click="sendCurrentLocation"
+        class="min-w-[36px] min-h-[42px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/5 shrink-0"
+        title="ارسال لوکیشن"
+      >
+        <MapPin class="w-4 h-4" />
+      </button>
+
       <!-- Photo Upload (hidden while recording to keep mobile bar roomy) -->
       <label
         v-if="!isRecording && mediaEnabled !== false"

@@ -212,6 +212,13 @@ function handleAdminSendSystemMsg(targetUserId: string, text: string) {
   realtime.sendInboxPacket(targetUserId, { type: 'message', message: msg });
 }
 
+function handleAdminBroadcast(text: string) {
+  for (const userId of Object.keys(directory.value)) {
+    if (userId === currentUser.value?.id) continue;
+    handleAdminSendSystemMsg(userId, text);
+  }
+}
+
 function handleAdminDeleteAuditEntries(eventIds: string[]) {
   if (!eventIds.length) return;
   const delSet = new Set(eventIds);
@@ -1208,9 +1215,18 @@ function openChatWithPeer(peerId: string) {
 }
 
 function sendChatMessage(
-  kind: 'text' | 'voice' | 'image' | 'video',
+  kind: 'text' | 'voice' | 'image' | 'video' | 'file' | 'game' | 'location',
   text: string,
-  extra?: { mediaDataUrl?: string; voiceDurationSec?: number; replyTo?: ChatMessage }
+  extra?: {
+    mediaDataUrl?: string;
+    voiceDurationSec?: number;
+    fileName?: string;
+    fileSize?: string;
+    gameData?: any;
+    latitude?: number;
+    longitude?: number;
+    replyTo?: ChatMessage;
+  }
 ) {
   if (!currentUser.value || !activePeerId.value) return;
   const peerId = activePeerId.value;
@@ -1233,6 +1249,11 @@ function sendChatMessage(
     text,
     mediaDataUrl: extra?.mediaDataUrl,
     voiceDurationSec: extra?.voiceDurationSec,
+    fileName: extra?.fileName,
+    fileSize: extra?.fileSize,
+    gameData: extra?.gameData,
+    latitude: extra?.latitude,
+    longitude: extra?.longitude,
     replyToId: extra?.replyTo?.id,
     replyPreview: extra?.replyTo ? extra.replyTo.text || t.value.voiceNote : undefined,
     timestamp: Date.now(),
@@ -1799,6 +1820,7 @@ onUnmounted(() => {
     :admin-config="adminConfig"
     @record-audit="(entry) => { saveAuditEntry(entry); realtime.publishAuditEntry(entry); }"
     @update-admin-config="handleUpdateAdminConfig"
+    @broadcast="handleAdminBroadcast"
     @delete-user="handleAdminDeleteUser"
     @send-system-msg="handleAdminSendSystemMsg"
     @delete-audit-entries="handleAdminDeleteAuditEntries"
@@ -1938,7 +1960,7 @@ onUnmounted(() => {
     <!-- Main Responsive Messenger Shell -->
     <div
       v-else
-      class="app-viewport flex flex-col bg-slate-50 dark:bg-[#080C14] text-slate-900 dark:text-slate-100 overflow-hidden"
+      :data-accent="settings.accent || 'gold'" class="app-viewport flex flex-col bg-slate-50 dark:bg-[#080C14] text-slate-900 dark:text-slate-100 overflow-hidden"
     >
       <!-- Mobile Compact Sticky Header (52px) when NOT inside an open mobile chat -->
       <header
@@ -2142,6 +2164,9 @@ onUnmounted(() => {
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"
               @send-image="(url, caption) => sendChatMessage('image', caption, { mediaDataUrl: url })"
               @send-video="(url, caption) => sendChatMessage('video', caption, { mediaDataUrl: url })"
+              @send-file="(url, name, size, caption) => sendChatMessage('file', caption, { mediaDataUrl: url, fileName: name, fileSize: size })"
+              @send-game="(gameData) => sendChatMessage('game', 'Tic-Tac-Toe Game', { gameData })"
+              @send-location="(lat, lng, caption) => sendChatMessage('location', caption, { latitude: lat, longitude: lng })"
               @start-call="(ctype) => activePeerId && startVoiceCall(activePeerId, ctype)"
               @open-peer="openChatWithPeer"
               @typing="handleTypingEmit"
