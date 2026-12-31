@@ -148,14 +148,17 @@ export async function loadChatsPersistent(userId: string): Promise<Record<string
   return {};
 }
 
-function clonePlain<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((item) => clonePlain(item)) as unknown as T;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (v !== undefined) out[k] = clonePlain(v);
+function cloneChatsShallow(chats: Record<string, ChatMessage[]>): Record<string, ChatMessage[]> {
+  const out: Record<string, ChatMessage[]> = {};
+  for (const [peerId, list] of Object.entries(chats)) {
+    if (!Array.isArray(list)) continue;
+    out[peerId] = list.map((m) => ({
+      ...m,
+      reactions: m.reactions ? { ...m.reactions } : undefined,
+      gameData: m.gameData ? { ...m.gameData, board: [...m.gameData.board] } : undefined,
+    }));
   }
-  return out as T;
+  return out;
 }
 
 function hasLargeMedia(chats: Record<string, ChatMessage[]>): boolean {
@@ -169,7 +172,7 @@ function hasLargeMedia(chats: Record<string, ChatMessage[]>): boolean {
 }
 
 export async function saveChatsPersistent(userId: string, chats: Record<string, ChatMessage[]>): Promise<void> {
-  const plain = clonePlain(chats);
+  const plain = cloneChatsShallow(chats);
   await kvSet(`chats_${userId}`, plain);
   if (hasLargeMedia(plain)) return;
   try {

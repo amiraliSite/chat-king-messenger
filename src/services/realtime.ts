@@ -20,9 +20,9 @@ const CLOUD_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
 ];
 const MAX_RETAINED_BYTES = 420_000;
-export const CHUNK_THRESHOLD_CHARS = 160_000;
-export const MEDIA_CHUNK_SIZE = 44_000;
-export const FAST_INLINE_MEDIA_BYTES = 1.5 * 1024 * 1024;
+export const CHUNK_THRESHOLD_CHARS = 180_000;
+export const MEDIA_CHUNK_SIZE = 96_000;
+export const FAST_INLINE_MEDIA_BYTES = 2 * 1024 * 1024; // Above 2 MB use instant WebRTC direct when peer is online
 export const MAX_SYNC_MEDIA_BYTES = 10 * 1024 * 1024;
 export const DIRECT_MAX_BYTES = 100 * 1024 * 1024; // Up to 100 MB: direct transfer only, never cloud
 
@@ -215,8 +215,8 @@ export class ChatKingRealtime {
     const client = mqtt.connect(slot.url, {
       clientId,
       clean: true,
-      connectTimeout: 8000,
-      reconnectPeriod: 3000,
+      connectTimeout: 6000,
+      reconnectPeriod: 1500,
       keepalive: 20,
       will: this.currentUserId
         ? {
@@ -472,7 +472,7 @@ export class ChatKingRealtime {
     }
   }
 
-  private publishRaw(topic: string, payload: string, retain = false) {
+  private publishRaw(topic: string, payload: string, retain = false, qos: 0 | 1 = 1) {
     if (retain && payload.length > MAX_RETAINED_BYTES) {
       return;
     }
@@ -491,12 +491,12 @@ export class ChatKingRealtime {
     for (const slot of this.brokers) {
       if (slot.connected && slot.client?.connected) {
         try {
-          slot.client.publish(topic, payload, { qos: 1, retain }, (err) => {
+          slot.client.publish(topic, payload, { qos, retain }, (err) => {
             if (err && !this.disposed) {
               // Retry failed publish on the next tick via any healthy sibling broker
               const alt = this.brokers.find((b) => b !== slot && b.connected && b.client?.connected);
               if (alt?.client) {
-                try { alt.client.publish(topic, payload, { qos: 1, retain }); } catch {}
+                try { alt.client.publish(topic, payload, { qos, retain }); } catch {}
               }
             }
           });
@@ -511,8 +511,8 @@ export class ChatKingRealtime {
     }
   }
 
-  private publish(topic: string, payloadObj: unknown, retain = false) {
-    this.publishRaw(topic, JSON.stringify(payloadObj), retain);
+  private publish(topic: string, payloadObj: unknown, retain = false, qos: 0 | 1 = 1) {
+    this.publishRaw(topic, JSON.stringify(payloadObj), retain, qos);
   }
 
   private flushQueueToSlot(slot: BrokerSlot) {
@@ -613,11 +613,11 @@ export class ChatKingRealtime {
   }
 
   public publishPublicTyping(fromId: string, fromName: string, isTyping: boolean) {
-    this.publish(`${NAMESPACE}/public_typing_v1`, { fromId, fromName, isTyping }, false);
+    this.publish(`${NAMESPACE}/public_typing_v1`, { fromId, fromName, isTyping }, false, 0);
   }
 
   public publishHistoryMessage(ownerUserId: string, msg: ChatMessage) {
-    this.publish(`${NAMESPACE}/history/${ownerUserId}/${msg.id}`, msg, true);
+    this.publish(`${NAMESPACE}/history/${ownerUserId}/${msg.id}`, msg, true, 1);
   }
 
   private publishRawWithAck(topic: string, payload: string, retain = false, timeoutMs = 2500): Promise<void> {
@@ -633,6 +633,9 @@ export class ChatKingRealtime {
       this.outboxQueue.push({ topic, payload, retain });
       return Promise.resolve();
     }
+    const hiveSlot = connected.find((b) => b.url.includes('hivemq'));
+    // HiveMQ reliably retains 100KB+ chunks; skip redundant >64KB chunk upload to EMQX when HiveMQ is up (2x less upload bandwidth)
+    const targets = hiveSlot && retain && payload.length > 64_000 ? [hiveSlot] : connected;
     return new Promise((resolve) => {
       let done = false;
       const finish = () => {
@@ -643,8 +646,8 @@ export class ChatKingRealtime {
       };
       const timer = window.setTimeout(finish, timeoutMs);
       let acked = 0;
-      const targetAcks = connected.some((b) => b.url.includes('hivemq')) ? 1 : connected.length;
-      for (const slot of connected) {
+      const targetAcks = hiveSlot ? 1 : targets.length;
+      for (const slot of targets) {
         try {
           slot.client!.publish(topic, payload, { qos: 1, retain }, (err) => {
             if (!err) {
@@ -674,8 +677,8 @@ export class ChatKingRealtime {
     const total = Math.ceil(dataUrl.length / MEDIA_CHUNK_SIZE);
     if (!uniqueOwners.length || total === 0) return 0;
 
-    // Sliding window of 8 concurrent in-flight chunks: fast inline delivery while still awaiting every PUBACK
-    const WINDOW = 8;
+    // Sliding window of 12 concurrent 96KB chunks: ~4x faster inline delivery
+    const WINDOW = 12;
     let nextIdx = 0;
     let completed = 0;
 
@@ -759,11 +762,12 @@ export class ChatKingRealtime {
   }
 
   public sendInboxPacket(targetUserId: string, packet: InboxWirePacket) {
-    this.publish(`${NAMESPACE}/inbox/${targetUserId}`, packet, false);
+    // Ephemeral live path at QoS 0 for instant zero-ACK latency; durable backup uses publishHistoryMessage (QoS 1 retained)
+    this.publish(`${NAMESPACE}/inbox/${targetUserId}`, packet, false, 0);
   }
 
   public sendRTCSignal(targetUserId: string, signal: RTCSignalPacket) {
-    this.publish(`${NAMESPACE}/rtc/${targetUserId}`, signal, false);
+    this.publish(`${NAMESPACE}/rtc/${targetUserId}`, signal, false, 0);
   }
 
   public disconnect() {

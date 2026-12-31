@@ -1544,7 +1544,7 @@ function persistChats() {
     if (!currentUser.value) return;
     saveChatsPersistent(currentUser.value.id, chatsMap.value);
     saveUnreadPersistent(currentUser.value.id, unreadMap.value);
-  }, 250);
+  }, 650);
 }
 
 function persistPublic() {
@@ -2364,23 +2364,23 @@ function sendChatMessage(
     ? { ...msg, mediaDataUrl: '', chunked: true, chunkCount, senderAvatar: undefined }
     : { ...msg, senderAvatar: undefined };
 
-  // Retained persistent cloud backup + live same-account mirror for sender's other phones/browsers
-  realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
-  realtime.sendInboxPacket(currentUser.value.id, {
-    type: 'message',
-    message: wireMsg,
-  });
-
   if (!isSelf) {
-    // Instant delivery + retained persistent cloud backup for recipient
-    realtime.publishHistoryMessage(peerId, wireMsg);
+    // Instant QoS-0 live delivery first so message appears immediately, then retained persistent backup
     const lightProfile: UserProfile = { ...currentUser.value, avatarDataUrl: '' };
     realtime.sendInboxPacket(peerId, {
       type: 'message',
       message: wireMsg,
       senderProfile: lightProfile,
     });
+    realtime.publishHistoryMessage(peerId, wireMsg);
   }
+
+  // Same-account mirror + retained history backup
+  realtime.sendInboxPacket(currentUser.value.id, {
+    type: 'message',
+    message: wireMsg,
+  });
+  realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
 
   if (shouldChunk) {
     const owners = isSelf ? [currentUser.value.id] : [currentUser.value.id, peerId];

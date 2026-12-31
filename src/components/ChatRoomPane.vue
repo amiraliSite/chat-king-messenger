@@ -36,7 +36,7 @@ import {
 import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
-import { DIRECT_MAX_BYTES, MAX_SYNC_MEDIA_BYTES } from '../services/realtime';
+import { DIRECT_MAX_BYTES, FAST_INLINE_MEDIA_BYTES, MAX_SYNC_MEDIA_BYTES } from '../services/realtime';
 import { warmCloudUpload, type CloudUploadProgress } from '../services/cloudUpload';
 import { formatByteSize } from '../services/p2pTransfer';
 import { COPY } from '../services/i18n';
@@ -210,8 +210,9 @@ function handleFilePick(e: Event) {
   if (!file) return;
   target.value = '';
   mediaError.value = '';
-  // Files over 10 MB use direct HTTPS transfer (1 GB+ supported, works offline for recipient)
-  if (file.size > MAX_SYNC_MEDIA_BYTES) {
+  // Over 10 MB (always) OR over 2 MB when recipient is online: send directly via WebRTC DataChannel
+  const useFastDirectOnline = !isSaved.value && !!props.presence?.online && file.size > FAST_INLINE_MEDIA_BYTES;
+  if (file.size > MAX_SYNC_MEDIA_BYTES || useFastDirectOnline) {
     emit('send-p2p-file', file, 'file', draftText.value.trim());
     draftText.value = '';
     return;
@@ -526,8 +527,9 @@ async function handleMediaPick(e: Event) {
 
   const isVideo = file.type.startsWith('video/');
   if (isVideo) {
-    // Videos up to 10 MB send as real inline playable videos; larger videos (1 GB+) use direct fast transfer
-    if (file.size > MAX_SYNC_MEDIA_BYTES) {
+    // Over 10 MB (always) OR over 2 MB when recipient is online: direct WebRTC P2P (no Base64 bloat)
+    const useFastDirectOnline = !isSaved.value && !!props.presence?.online && file.size > FAST_INLINE_MEDIA_BYTES;
+    if (file.size > MAX_SYNC_MEDIA_BYTES || useFastDirectOnline) {
       emit('send-p2p-file', file, 'video', draftText.value.trim());
       draftText.value = '';
       return;
