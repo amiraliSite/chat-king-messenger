@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Search, Plus, MessageSquarePlus, Clock, Ban, UserPlus, Pin } from 'lucide-vue-next';
+import { Search, Plus, MessageSquarePlus, Clock, Ban, UserPlus, Pin, Smartphone, X } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
 import { formatClockTime, normalizeUserId } from '../services/crypto';
@@ -35,11 +35,14 @@ const props = defineProps<{
   typingMap: Record<string, boolean>;
   directory: Record<string, UserProfile>;
   badges?: Record<string, AdminBadgeType>;
+  showInstallBtn?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'select-peer', peerId: string): void;
   (e: 'open-direct-id', peerId: string): void;
+  (e: 'install-app'): void;
+  (e: 'hide-install'): void;
 }>();
 
 const t = computed(() => COPY[props.lang]);
@@ -94,6 +97,10 @@ function getPreview(conv: ConversationSummary): string {
   }
   if (conv.lastMessage.kind === 'voice') return `🎤 ${t.value.voiceNote}`;
   if (conv.lastMessage.kind === 'image') return `📷 ${t.value.photoNote}`;
+  if (conv.lastMessage.kind === 'video') return conv.lastMessage.text || (props.lang === 'fa' ? '🎬 ویدیو' : '🎬 Video');
+  if (conv.lastMessage.kind === 'file') return conv.lastMessage.fileName ? `📎 ${conv.lastMessage.fileName}` : (props.lang === 'fa' ? '📎 فایل' : '📎 File');
+  if (conv.lastMessage.kind === 'location') return props.lang === 'fa' ? '📍 موقعیت مکانی' : '📍 Location';
+  if (conv.lastMessage.kind === 'game') return props.lang === 'fa' ? '🎮 بازی دوز' : '🎮 Tic-Tac-Toe';
   return conv.lastMessage.text;
 }
 </script>
@@ -102,6 +109,30 @@ function getPreview(conv: ConversationSummary): string {
   <div class="flex flex-col h-full min-h-0">
     <!-- Search & New Chat Bar -->
     <div class="shrink-0 p-3 border-b border-slate-200/80 dark:border-slate-800/80 space-y-2">
+      <!-- Direct Install Web App Button (dismissible on mobile) -->
+      <div
+        v-if="showInstallBtn"
+        class="flex items-center gap-1.5 p-1.5 rounded-xl accent-soft-bg border border-amber-500/25"
+      >
+        <button
+          type="button"
+          @click="emit('install-app')"
+          class="flex-1 min-h-[38px] px-3 rounded-lg accent-bg text-xs font-extrabold flex items-center justify-center gap-2 hover:opacity-95 active:scale-[0.99] transition"
+        >
+          <Smartphone class="w-4 h-4 shrink-0" />
+          <span class="truncate">{{ lang === 'fa' ? 'نصب وب‌اپ' : 'Install Web App' }}</span>
+        </button>
+        <button
+          type="button"
+          @click="emit('hide-install')"
+          class="min-w-[38px] min-h-[38px] rounded-lg flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-black/10 dark:hover:bg-white/10 transition shrink-0"
+          :aria-label="lang === 'fa' ? 'مخفی کردن دکمه نصب' : 'Hide install button'"
+          :title="lang === 'fa' ? 'مخفی کردن' : 'Hide'"
+        >
+          <X class="w-4 h-4" />
+        </button>
+      </div>
+
       <div class="flex items-center gap-2">
         <div class="relative flex-1 min-w-0">
           <Search class="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none" />

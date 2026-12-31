@@ -18,6 +18,9 @@ const CLOUD_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
 ];
 const MAX_RETAINED_BYTES = 420_000;
+export const CHUNK_THRESHOLD_CHARS = 160_000;
+export const MEDIA_CHUNK_SIZE = 44_000;
+export const MAX_SYNC_MEDIA_BYTES = 10 * 1024 * 1024;
 
 export interface RealtimeListeners {
   onConnectionChange?: (state: ConnectionState, endpoint: string) => void;
@@ -31,6 +34,7 @@ export interface RealtimeListeners {
   onPublicTyping?: (data: { fromId: string; fromName: string; isTyping: boolean }) => void;
   onHistoryMessage?: (msg: ChatMessage) => void;
   onHistoryMessageDelete?: (msgId: string) => void;
+  onMediaChunk?: (data: { msgId: string; index: number; total: number; data: string }) => void;
   onHistoryReaction?: (data: { messageId: string; fromId: string; emoji: string }) => void;
   onSeenCursor?: (data: { peerId: string; seenUpTo: number }) => void;
   onRelationUpdate?: (packet: RelationWirePacket) => void;
@@ -238,6 +242,7 @@ export class ChatKingRealtime {
         client.subscribe(`${NAMESPACE}/inbox/${this.currentUserId}`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/rtc/${this.currentUserId}`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/history/${this.currentUserId}/+`, { qos: 1 });
+        client.subscribe(`${NAMESPACE}/mchunk/${this.currentUserId}/+/+`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/hreact/${this.currentUserId}/+`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/seen/${this.currentUserId}/+`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/rel/${this.currentUserId}/+`, { qos: 1 });
@@ -311,6 +316,29 @@ export class ChatKingRealtime {
         }
         const data = JSON.parse(raw) as ChatMessage;
         if (data && data.id) this.listeners.onHistoryMessage?.(data);
+        return;
+      }
+      if (topic.startsWith(`${NAMESPACE}/mchunk/${this.currentUserId}/`)) {
+        if (!raw) return;
+        const rest = topic.slice(`${NAMESPACE}/mchunk/${this.currentUserId}/`.length);
+        const slashIdx = rest.lastIndexOf('/');
+        if (slashIdx <= 0) return;
+        const msgId = rest.slice(0, slashIdx);
+        const parsed = JSON.parse(raw) as { index: number; total: number; data: string };
+        if (
+          msgId &&
+          parsed &&
+          typeof parsed.index === 'number' &&
+          typeof parsed.total === 'number' &&
+          typeof parsed.data === 'string'
+        ) {
+          this.listeners.onMediaChunk?.({
+            msgId,
+            index: parsed.index,
+            total: parsed.total,
+            data: parsed.data,
+          });
+        }
         return;
       }
 
@@ -573,8 +601,37 @@ export class ChatKingRealtime {
     this.publish(`${NAMESPACE}/history/${ownerUserId}/${msg.id}`, msg, true);
   }
 
-  public deleteHistoryMessage(ownerUserId: string, msgId: string) {
+  public async publishMediaChunks(
+    ownerUserIds: string[],
+    msgId: string,
+    dataUrl: string,
+    onProgress?: (pct: number) => void
+  ): Promise<number> {
+    const uniqueOwners = Array.from(new Set(ownerUserIds.filter(Boolean)));
+    const total = Math.ceil(dataUrl.length / MEDIA_CHUNK_SIZE);
+    if (!uniqueOwners.length || total === 0) return 0;
+    for (let i = 0; i < total; i++) {
+      if (this.disposed) break;
+      const chunk = dataUrl.slice(i * MEDIA_CHUNK_SIZE, (i + 1) * MEDIA_CHUNK_SIZE);
+      const payload = JSON.stringify({ index: i, total, data: chunk });
+      for (const ownerId of uniqueOwners) {
+        this.publishRaw(`${NAMESPACE}/mchunk/${ownerId}/${msgId}/${i}`, payload, true);
+      }
+      onProgress?.(Math.round(((i + 1) / total) * 100));
+      if (i % 2 === 1 && i < total - 1) {
+        await new Promise((r) => window.setTimeout(r, 32));
+      }
+    }
+    return total;
+  }
+
+  public deleteHistoryMessage(ownerUserId: string, msgId: string, chunkCount = 0) {
     this.publishRaw(`${NAMESPACE}/history/${ownerUserId}/${msgId}`, '', true);
+    if (chunkCount > 0) {
+      for (let i = 0; i < chunkCount; i++) {
+        this.publishRaw(`${NAMESPACE}/mchunk/${ownerUserId}/${msgId}/${i}`, '', true);
+      }
+    }
   }
 
   public publishHistoryReaction(ownerUserId: string, messageId: string, fromId: string, emoji: string) {

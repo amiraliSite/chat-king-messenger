@@ -13,7 +13,7 @@ import VoiceCallOverlay from './components/VoiceCallOverlay.vue';
 import { usePWAInstall } from './composables/usePWAInstall';
 import { hashPassword, playUiTone } from './services/crypto';
 import { COPY } from './services/i18n';
-import { ChatKingRealtime } from './services/realtime';
+import { CHUNK_THRESHOLD_CHARS, MEDIA_CHUNK_SIZE, ChatKingRealtime } from './services/realtime';
 import {
   detectDeviceSummary,
   ejectToPublicRoot,
@@ -109,11 +109,82 @@ const activePeerId = ref<string | null>(null);
 const isAdminVaultRoute = ref(false);
 const adminConfig = ref<AdminConfig>({ ...DEFAULT_ADMIN_CONFIG });
 const dismissedBannerKey = ref('');
-async function handleDirectInstall() {
-  const res = await triggerInstall();
-  if (res === 'ios') {
-    alert(settings.value.lang === 'fa' ? 'برای نصب در آیفون: دکمه Share در مرورگر را بزنید و گزینه Add to Home Screen را انتخاب کنید.' : 'To install on iOS: tap the Share button and select Add to Home Screen.');
+const hideChatInstall = ref(false);
+try {
+  hideChatInstall.value = localStorage.getItem('ck_hide_chat_install_v1') === '1';
+} catch {
+  // ignore
+}
+function hideChatInstallBanner() {
+  hideChatInstall.value = true;
+  dismissInstallBanner.value = true;
+  try {
+    localStorage.setItem('ck_hide_chat_install_v1', '1');
+  } catch {
+    // ignore
   }
+}
+const mediaProgressMap = ref<Record<string, number>>({});
+const mediaChunkBuffers = new Map<string, { total: number; parts: string[]; received: number }>();
+const pendingReassembledMedia = new Map<string, string>();
+
+function compareChatMessages(a: ChatMessage, b: ChatMessage): number {
+  if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
+  return a.id.localeCompare(b.id);
+}
+
+function setMediaProgress(msgId: string, pct: number | null) {
+  const next = { ...mediaProgressMap.value };
+  if (pct === null || pct >= 100) {
+    delete next[msgId];
+  } else {
+    next[msgId] = Math.max(0, Math.min(99, pct));
+  }
+  mediaProgressMap.value = next;
+}
+
+function toWireMessage(msg: ChatMessage): ChatMessage {
+  const isChunked = !!msg.chunked || (!!msg.mediaDataUrl && msg.mediaDataUrl.length > CHUNK_THRESHOLD_CHARS);
+  if (!isChunked) return { ...msg, senderAvatar: undefined };
+  return {
+    ...msg,
+    mediaDataUrl: '',
+    chunked: true,
+    chunkCount: msg.chunkCount || Math.ceil((msg.mediaDataUrl?.length || 0) / MEDIA_CHUNK_SIZE) || undefined,
+    senderAvatar: undefined,
+  };
+}
+
+function applyReassembledMedia(msgId: string, dataUrl: string) {
+  let found = false;
+  let changed = false;
+  const nextMap: Record<string, ChatMessage[]> = {};
+  for (const [peerId, list] of Object.entries(chatsMap.value)) {
+    const idx = list.findIndex((m) => m.id === msgId);
+    if (idx >= 0) {
+      found = true;
+      const target = list[idx];
+      if (!target.mediaDataUrl || target.mediaDataUrl.length < dataUrl.length) {
+        const nextList = [...list];
+        nextList[idx] = { ...target, mediaDataUrl: dataUrl };
+        nextMap[peerId] = nextList;
+        changed = true;
+        continue;
+      }
+    }
+    nextMap[peerId] = list;
+  }
+  if (!found) {
+    // Chunks arrived before the message header (common on initial MQTT retained sync)
+    pendingReassembledMedia.set(msgId, dataUrl);
+  } else {
+    pendingReassembledMedia.delete(msgId);
+  }
+  if (changed) {
+    chatsMap.value = nextMap;
+    persistChats();
+  }
+  setMediaProgress(msgId, null);
 }
 function dismissBanner() {
   dismissedBannerKey.value = activeBannerKey.value;
@@ -523,7 +594,7 @@ function retryPendingMessagesForPeer(peerId: string) {
   lastRetryByPeer[peerId] = now;
   const lightProfile: UserProfile = { ...currentUser.value, avatarDataUrl: '' };
   for (const m of pending) {
-    const wireMsg: ChatMessage = { ...m, senderAvatar: undefined };
+    const wireMsg = toWireMessage(m);
     realtime.publishHistoryMessage(peerId, wireMsg);
     realtime.sendInboxPacket(peerId, {
       type: 'message',
@@ -677,7 +748,10 @@ async function loadAccountData(userId: string) {
   pinnedChatIds.value = savedPins;
   chatTimersMap.value = savedTimers;
 
-  const mergedChats: Record<string, ChatMessage[]> = { ...savedChats };
+  const mergedChats: Record<string, ChatMessage[]> = {};
+  for (const [pid, list] of Object.entries(savedChats)) {
+    mergedChats[pid] = Array.isArray(list) ? [...list].sort(compareChatMessages) : [];
+  }
   if (!mergedChats[userId]) mergedChats[userId] = [];
   chatsMap.value = mergedChats;
   unreadMap.value = savedUnread;
@@ -761,9 +835,14 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
           : msg.status;
     const keepExistingEdit =
       existing.editedAt && (!msg.editedAt || existing.editedAt > msg.editedAt);
+    const cachedMedia = pendingReassembledMedia.get(msg.id);
+    if (cachedMedia) pendingReassembledMedia.delete(msg.id);
     const updated: ChatMessage = {
       ...existing,
       ...msg,
+      mediaDataUrl: msg.mediaDataUrl || cachedMedia || existing.mediaDataUrl,
+      chunked: msg.chunked || existing.chunked,
+      chunkCount: msg.chunkCount || existing.chunkCount,
       text: keepExistingEdit ? existing.text : msg.text,
       editedAt: keepExistingEdit ? existing.editedAt : msg.editedAt,
       senderAvatar: msg.senderAvatar || existing.senderAvatar,
@@ -772,6 +851,7 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
     };
     const nextList = [...list];
     nextList[existingIdx] = updated;
+    nextList.sort(compareChatMessages);
     chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
     persistChats();
     return;
@@ -786,11 +866,14 @@ function upsertHistoryMessage(msg: ChatMessage, markUnreadIfIncoming = false) {
       : isViewing
         ? 'seen'
         : 'delivered';
+  const cachedMedia = pendingReassembledMedia.get(msg.id);
+  if (cachedMedia) pendingReassembledMedia.delete(msg.id);
   const nextMsg: ChatMessage = {
     ...msg,
+    mediaDataUrl: msg.mediaDataUrl || cachedMedia,
     status: resolvedStatus,
   };
-  const nextList = [...list, nextMsg].sort((a, b) => a.timestamp - b.timestamp);
+  const nextList = [...list, nextMsg].sort(compareChatMessages);
   chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
 
   if (markUnreadIfIncoming && !isViewing && msg.fromId !== myId) {
@@ -955,6 +1038,9 @@ function setupRealtime(userId: string) {
       }
     },
     onHistoryMessageDelete(msgId) {
+      mediaChunkBuffers.delete(msgId);
+      pendingReassembledMedia.delete(msgId);
+      setMediaProgress(msgId, null);
       const nextMap: Record<string, ChatMessage[]> = {};
       let changed = false;
       for (const [peerId, list] of Object.entries(chatsMap.value)) {
@@ -965,6 +1051,34 @@ function setupRealtime(userId: string) {
       if (changed) {
         chatsMap.value = nextMap;
         persistChats();
+      }
+    },
+    onMediaChunk(chunk) {
+      if (!chunk || !chunk.msgId || chunk.total <= 0) return;
+      // Ignore chunks if this device already holds the complete media
+      if (pendingReassembledMedia.has(chunk.msgId)) return;
+      for (const list of Object.values(chatsMap.value)) {
+        const existing = list.find((m) => m.id === chunk.msgId);
+        if (existing && existing.mediaDataUrl && existing.mediaDataUrl.length > CHUNK_THRESHOLD_CHARS / 2) {
+          return;
+        }
+      }
+      let buf = mediaChunkBuffers.get(chunk.msgId);
+      if (!buf || buf.total !== chunk.total) {
+        buf = { total: chunk.total, parts: new Array(chunk.total).fill(''), received: 0 };
+        mediaChunkBuffers.set(chunk.msgId, buf);
+      }
+      if (chunk.index < 0 || chunk.index >= buf.total) return;
+      if (!buf.parts[chunk.index]) {
+        buf.parts[chunk.index] = chunk.data;
+        buf.received += 1;
+      }
+      const pct = Math.round((buf.received / buf.total) * 100);
+      setMediaProgress(chunk.msgId, pct);
+      if (buf.received >= buf.total) {
+        const fullDataUrl = buf.parts.join('');
+        mediaChunkBuffers.delete(chunk.msgId);
+        applyReassembledMedia(chunk.msgId, fullDataUrl);
       }
     },
     onHistoryReaction(data) {
@@ -1150,6 +1264,9 @@ function handleLogout() {
   relationsMap.value = {};
   pinnedChatIds.value = [];
   chatTimersMap.value = {};
+  mediaProgressMap.value = {};
+  mediaChunkBuffers.clear();
+  pendingReassembledMedia.clear();
   setupRealtime('');
 }
 
@@ -1212,7 +1329,8 @@ const conversations = computed<ConversationSummary[]>(() => {
 const activeMessages = computed<ChatMessage[]>(() => {
   if (!activePeerId.value) return [];
   if (activePeerId.value === PUBLIC_ROOM_ID) return publicMessages.value;
-  return chatsMap.value[activePeerId.value] || [];
+  const list = chatsMap.value[activePeerId.value] || [];
+  return [...list].sort(compareChatMessages);
 });
 
 const totalUnread = computed(
@@ -1258,8 +1376,15 @@ function sendChatMessage(
   if (kind === 'voice' && !adminConfig.value.voiceEnabled) return;
   if (kind === 'image' && !adminConfig.value.mediaEnabled) return;
 
+  const existingList = chatsMap.value[peerId] || [];
+  const lastTs = existingList.length ? existingList[existingList.length - 1].timestamp : 0;
+  const sendTs = Math.max(Date.now(), lastTs + 1);
+  const rawMedia = extra?.mediaDataUrl || '';
+  const shouldChunk = !!rawMedia && rawMedia.length > CHUNK_THRESHOLD_CHARS && !rawMedia.startsWith('blob:');
+  const chunkCount = shouldChunk ? Math.ceil(rawMedia.length / MEDIA_CHUNK_SIZE) : undefined;
+
   const msg: ChatMessage = {
-    id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    id: `msg_${sendTs}_${Math.random().toString(36).slice(2, 7)}`,
     fromId: currentUser.value.id,
     toId: peerId,
     senderName: currentUser.value.displayName,
@@ -1267,6 +1392,8 @@ function sendChatMessage(
     kind,
     text,
     mediaDataUrl: extra?.mediaDataUrl,
+    chunked: shouldChunk || undefined,
+    chunkCount,
     voiceDurationSec: extra?.voiceDurationSec,
     fileName: extra?.fileName,
     fileSize: extra?.fileSize,
@@ -1275,9 +1402,9 @@ function sendChatMessage(
     longitude: extra?.longitude,
     replyToId: extra?.replyTo?.id,
     replyPreview: extra?.replyTo ? extra.replyTo.text || t.value.voiceNote : undefined,
-    timestamp: Date.now(),
+    timestamp: sendTs,
     ttlSec: chatTimersMap.value[peerId] || undefined,
-    expiresAt: chatTimersMap.value[peerId] ? Date.now() + chatTimersMap.value[peerId] * 1000 : undefined,
+    expiresAt: chatTimersMap.value[peerId] ? sendTs + chatTimersMap.value[peerId] * 1000 : undefined,
     status: isSelf || isPublic ? 'seen' : 'sent',
   };
 
@@ -1292,22 +1419,38 @@ function sendChatMessage(
   ensurePeerConversation(peerId);
   chatsMap.value = {
     ...chatsMap.value,
-    [peerId]: [...(chatsMap.value[peerId] || []), msg],
+    [peerId]: [...(chatsMap.value[peerId] || []), msg].sort(compareChatMessages),
   };
   persistChats();
 
-  // Retained persistent cloud backup for sender
-  realtime.publishHistoryMessage(currentUser.value.id, msg);
+  const wireMsg: ChatMessage = shouldChunk
+    ? { ...msg, mediaDataUrl: '', chunked: true, chunkCount, senderAvatar: undefined }
+    : { ...msg, senderAvatar: undefined };
+
+  // Retained persistent cloud backup for sender (syncs to other browsers/devices on same account!)
+  realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
 
   if (!isSelf) {
     // Instant delivery + retained persistent cloud backup for recipient
-    realtime.publishHistoryMessage(peerId, msg);
+    realtime.publishHistoryMessage(peerId, wireMsg);
     const lightProfile: UserProfile = { ...currentUser.value, avatarDataUrl: '' };
     realtime.sendInboxPacket(peerId, {
       type: 'message',
-      message: msg,
+      message: wireMsg,
       senderProfile: lightProfile,
     });
+  }
+
+  if (shouldChunk) {
+    const owners = isSelf ? [currentUser.value.id] : [currentUser.value.id, peerId];
+    setMediaProgress(msg.id, 1);
+    realtime
+      .publishMediaChunks(owners, msg.id, rawMedia, (pct) => {
+        setMediaProgress(msg.id, pct);
+      })
+      .finally(() => {
+        setMediaProgress(msg.id, null);
+      });
   }
 }
 
@@ -1372,7 +1515,7 @@ function handleEditMessage(messageId: string, newText: string) {
   chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
   persistChats();
 
-  const wireMsg: ChatMessage = { ...updated, senderAvatar: undefined };
+  const wireMsg = toWireMessage(updated);
   realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
   if (peerId !== currentUser.value.id && canCommunicateWith(peerId)) {
     realtime.publishHistoryMessage(peerId, wireMsg);
@@ -1397,10 +1540,10 @@ function handleDeleteMessage(messageId: string) {
     [peerId]: list.filter((m) => m.id !== messageId),
   };
   persistChats();
-  realtime.deleteHistoryMessage(currentUser.value.id, messageId);
+  realtime.deleteHistoryMessage(currentUser.value.id, messageId, target?.chunkCount || 0);
   // If deleting own message in a DM, delete it for the recipient too
   if (target && target.fromId === currentUser.value.id && peerId !== currentUser.value.id) {
-    realtime.deleteHistoryMessage(peerId, messageId);
+    realtime.deleteHistoryMessage(peerId, messageId, target?.chunkCount || 0);
     realtime.sendInboxPacket(peerId, {
       type: 'delete',
       messageId,
@@ -1434,7 +1577,7 @@ function togglePinMessage(messageId: string) {
   chatsMap.value = { ...chatsMap.value, [peerId]: nextList };
   persistChats();
 
-  const wireMsg: ChatMessage = { ...updated, senderAvatar: undefined };
+  const wireMsg = toWireMessage(updated);
   realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
   if (peerId !== currentUser.value.id) {
     realtime.publishHistoryMessage(peerId, wireMsg);
@@ -1466,7 +1609,7 @@ function purgeExpiredMessages() {
     const kept = list.filter((m) => {
       if (m.expiresAt && now >= m.expiresAt) {
         changed = true;
-        realtime.deleteHistoryMessage(currentUser.value!.id, m.id);
+        realtime.deleteHistoryMessage(currentUser.value!.id, m.id, m.chunkCount || 0);
         return false;
       }
       return true;
@@ -1483,7 +1626,7 @@ function handleDeleteChat(peerId: string) {
   if (!currentUser.value || !peerId || peerId === PUBLIC_ROOM_ID) return;
   const msgs = chatsMap.value[peerId] || [];
   for (const m of msgs) {
-    realtime.deleteHistoryMessage(currentUser.value.id, m.id);
+    realtime.deleteHistoryMessage(currentUser.value.id, m.id, m.chunkCount || 0);
   }
   const nextChats = { ...chatsMap.value };
   if (peerId === currentUser.value.id) {
@@ -1908,43 +2051,6 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <!-- Floating PWA Install Prompt Notification -->
-    <div
-      v-if="!isInstalled && !dismissInstallBanner && canPromptInstall"
-      class="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-6 sm:max-w-sm z-50 rounded-2xl bg-[#0D131F]/95 backdrop-blur-xl border border-amber-400/40 p-4 shadow-2xl text-slate-100 flex items-center justify-between gap-3"
-    >
-      <div class="flex items-center gap-3 min-w-0">
-        <div class="w-10 h-10 rounded-xl accent-bg flex items-center justify-center shrink-0 shadow-md">
-          <Smartphone class="w-5 h-5 text-slate-950" />
-        </div>
-        <div class="min-w-0">
-          <p class="text-xs font-extrabold truncate">
-            {{ settings.lang === 'fa' ? 'نصب برنامه روی صفحه گوشی' : 'Install App on Home Screen' }}
-          </p>
-          <p class="text-[11px] text-slate-400 truncate">
-            {{ settings.lang === 'fa' ? 'برای دسترسی سریع و بدون مرورگر' : 'For fast access & offline support' }}
-          </p>
-        </div>
-      </div>
-      <div class="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          @click="handleDirectInstall"
-          class="min-h-[38px] px-3.5 rounded-xl bg-amber-400 text-slate-950 font-extrabold text-xs shadow hover:opacity-95 transition"
-        >
-          {{ settings.lang === 'fa' ? 'نصب' : 'Install' }}
-        </button>
-        <button
-          type="button"
-          @click="dismissInstallBanner = true"
-          class="w-8 h-8 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] flex items-center justify-center text-slate-400 hover:text-slate-200"
-          aria-label="Close"
-        >
-          <X class="w-4 h-4" />
-        </button>
-      </div>
-    </div>
-
     <!-- Offline status strip -->
     <div
       v-if="!isNetworkOnline"
@@ -1995,7 +2101,7 @@ onUnmounted(() => {
         </div>
         <div class="flex items-center gap-2 shrink-0">
           <button
-            v-if="!isInstalled"
+            v-if="!isInstalled && !hideChatInstall && activeTab !== 'chats'"
             type="button"
             @click="handleInstallApp"
             class="min-h-[36px] px-2.5 rounded-xl accent-soft-bg accent-text text-[11px] font-bold flex items-center gap-1"
@@ -2014,32 +2120,6 @@ onUnmounted(() => {
           </button>
         </div>
       </header>
-
-      <!-- Mobile Web App Install Banner (dismissible per session) -->
-      <div
-        v-if="!isInstalled && !dismissInstallBanner && !(activeTab === 'chats' && activePeerId)"
-        class="md:hidden shrink-0 px-3 py-2 bg-amber-500/10 border-b border-amber-500/20 flex items-center justify-between gap-2"
-      >
-        <button
-          type="button"
-          @click="handleInstallApp"
-          class="flex items-center gap-2 min-w-0 flex-1 text-start"
-        >
-          <Smartphone class="w-4 h-4 accent-text shrink-0" />
-          <div class="min-w-0">
-            <p class="text-[11px] font-extrabold truncate">{{ t.installBannerTitle }}</p>
-            <p class="text-[10px] text-slate-500 dark:text-slate-400 truncate">{{ t.installBannerSub }}</p>
-          </div>
-        </button>
-        <button
-          type="button"
-          @click="dismissInstallBanner = true"
-          class="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-white shrink-0"
-          aria-label="Close"
-        >
-          <X class="w-3.5 h-3.5" />
-        </button>
-      </div>
 
       <!-- Desktop Split Pane + Mobile Body -->
       <div class="flex-1 flex min-h-0 overflow-hidden">
@@ -2148,8 +2228,11 @@ onUnmounted(() => {
             :typing-map="typingMap"
             :directory="directory"
             :badges="adminConfig.badges"
+            :show-install-btn="!isInstalled && !hideChatInstall"
             @select-peer="openChatWithPeer"
             @open-direct-id="openChatWithPeer"
+            @install-app="handleInstallApp"
+            @hide-install="hideChatInstallBanner"
           />
         </aside>
 
@@ -2179,6 +2262,7 @@ onUnmounted(() => {
               :video-calls-enabled="adminConfig.videoCallsEnabled"
               :voice-enabled="adminConfig.voiceEnabled"
               :media-enabled="adminConfig.mediaEnabled"
+              :media-progress="mediaProgressMap"
               @back="activePeerId = null"
               @send-text="(txt, replyTo) => sendChatMessage('text', txt, { replyTo })"
               @send-voice="(url, dur) => sendChatMessage('voice', '', { mediaDataUrl: url, voiceDurationSec: dur })"

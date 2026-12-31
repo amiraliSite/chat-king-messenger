@@ -30,10 +30,12 @@ import {
   Gamepad2,
   MapPin,
   FileText,
+  Loader2,
 } from 'lucide-vue-next';
 import AvatarBadge from './AvatarBadge.vue';
 import VerifiedBadge from './VerifiedBadge.vue';
 import { compressImageFile, formatClockTime, formatDuration } from '../services/crypto';
+import { MAX_SYNC_MEDIA_BYTES } from '../services/realtime';
 import { COPY } from '../services/i18n';
 import { SYSTEM_USER_ID, type AdminBadgeType, type AppLang, type ChatMessage, type PresenceInfo, type RelationStatus, type UserProfile } from '../types/chat';
 
@@ -56,6 +58,7 @@ const props = defineProps<{
   videoCallsEnabled?: boolean;
   voiceEnabled?: boolean;
   mediaEnabled?: boolean;
+  mediaProgress?: Record<string, number>;
 }>();
 
 const emit = defineEmits<{
@@ -86,13 +89,50 @@ const emit = defineEmits<{
 }>();
 
 
+const mediaError = ref('');
+
+function formatMaxMb(): string {
+  const mb = Math.round(MAX_SYNC_MEDIA_BYTES / (1024 * 1024));
+  return props.lang === 'fa' ? `${mb} مگابایت` : `${mb} MB`;
+}
+
+function getMediaProgress(id: string): number | undefined {
+  return props.mediaProgress?.[id];
+}
+
+function isMediaUploading(msg: ChatMessage): boolean {
+  if (!msg.mediaDataUrl) return false;
+  const pct = getMediaProgress(msg.id);
+  return pct !== undefined && pct < 100;
+}
+
+function isMediaDownloading(msg: ChatMessage): boolean {
+  return (
+    (msg.kind === 'video' || msg.kind === 'file' || msg.kind === 'image' || msg.kind === 'voice') &&
+    !!msg.chunked &&
+    !msg.mediaDataUrl
+  );
+}
+
+function chunkedMediaLabel(msg: ChatMessage): string {
+  const isFa = props.lang === 'fa';
+  if (msg.kind === 'video') return isFa ? 'در حال دریافت ویدیو...' : 'Receiving video...';
+  if (msg.kind === 'image') return isFa ? 'در حال دریافت تصویر...' : 'Receiving photo...';
+  if (msg.kind === 'voice') return isFa ? 'در حال دریافت پیام صوتی...' : 'Receiving voice note...';
+  return isFa ? `در حال دریافت فایل ${msg.fileName || ''}...` : `Receiving ${msg.fileName || 'file'}...`;
+}
+
 function handleFilePick(e: Event) {
   const target = e.target as HTMLInputElement;
   const file = target.files?.[0];
   if (!file) return;
   target.value = '';
-  if (file.size > 50 * 1024 * 1024) {
-    alert(props.lang === 'fa' ? 'حجم فایل نباید بیشتر از ۵۰ مگابایت باشد.' : 'File size cannot exceed 50MB.');
+  mediaError.value = '';
+  if (file.size > MAX_SYNC_MEDIA_BYTES) {
+    mediaError.value =
+      props.lang === 'fa'
+        ? `برای همگام‌سازی خودکار بین همه دستگاه‌ها، حداکثر حجم فایل ${formatMaxMb()} است.`
+        : `Max file size for cross-device sync is ${formatMaxMb()}.`;
     return;
   }
   const sizeMb = (file.size / (1024 * 1024)).toFixed(1) + ' MB';
@@ -100,6 +140,9 @@ function handleFilePick(e: Event) {
   reader.onload = () => {
     emit('send-file', reader.result as string, file.name, sizeMb, draftText.value.trim());
     draftText.value = '';
+  };
+  reader.onerror = () => {
+    mediaError.value = props.lang === 'fa' ? 'خطا در خواندن فایل.' : 'Could not read file.';
   };
   reader.readAsDataURL(file);
 }
@@ -350,7 +393,7 @@ let lastTypingSentAt = 0;
 
 
 
-watch(() => props.peerId, () => { stopTypingNow(); replyTarget.value = null; editTarget.value = null; confirmDeleteChat.value = false; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showTimerMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
+watch(() => props.peerId, () => { stopTypingNow(); mediaError.value = ''; replyTarget.value = null; editTarget.value = null; confirmDeleteChat.value = false; activeMenuMsgId.value = null; showWallpaperMenu.value = false; showTimerMenu.value = false; showProfileModal.value = false; avatarFullscreen.value = false; });
 
 watch(
   () => [props.peerId, props.messages.length],
@@ -398,23 +441,29 @@ async function handleMediaPick(e: Event) {
   const file = target.files?.[0];
   if (!file) return;
   target.value = '';
+  mediaError.value = '';
 
   const isVideo = file.type.startsWith('video/');
   if (isVideo) {
-    if (file.size > 1024 * 1024 * 1024) {
-      alert(props.lang === 'fa' ? 'حجم ویدیو نباید بیشتر از ۱ گیگابایت باشد.' : 'Video file cannot exceed 1GB.');
+    if (file.size > MAX_SYNC_MEDIA_BYTES) {
+      mediaError.value =
+        props.lang === 'fa'
+          ? `برای همگام‌سازی خودکار بین همه دستگاه‌ها، حداکثر حجم ویدیو ${formatMaxMb()} است.`
+          : `Max video size for cross-device sync is ${formatMaxMb()}.`;
       return;
     }
-    const mediaUrl =
-      file.size > 35 * 1024 * 1024
-        ? URL.createObjectURL(file)
-        : await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result as string);
-            reader.readAsDataURL(file);
-          });
-    emit('send-video', mediaUrl, draftText.value.trim());
-    draftText.value = '';
+    try {
+      const mediaUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(new Error('read_failed'));
+        reader.readAsDataURL(file);
+      });
+      emit('send-video', mediaUrl, draftText.value.trim());
+      draftText.value = '';
+    } catch {
+      mediaError.value = props.lang === 'fa' ? 'خطا در خواندن ویدیو.' : 'Could not read video.';
+    }
     return;
   }
 
@@ -427,6 +476,9 @@ async function handleMediaPick(e: Event) {
     reader.onload = () => {
       emit('send-image', reader.result as string, draftText.value.trim());
       draftText.value = '';
+    };
+    reader.onerror = () => {
+      mediaError.value = props.lang === 'fa' ? 'خطا در خواندن تصویر.' : 'Could not read image.';
     };
     reader.readAsDataURL(file);
   }
@@ -796,8 +848,28 @@ onUnmounted(() => {
           </div>
 
 
+          <!-- Chunked media receiving progress -->
+          <div
+            v-if="isMediaDownloading(msg)"
+            class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 min-w-[220px] space-y-2"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs font-bold">
+              <span class="flex items-center gap-2 min-w-0">
+                <Loader2 class="w-4 h-4 shrink-0 animate-spin" />
+                <span class="truncate">{{ chunkedMediaLabel(msg) }}</span>
+              </span>
+              <span class="font-mono-num shrink-0">{{ getMediaProgress(msg.id) ?? 0 }}%</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-black/15 dark:bg-white/15 overflow-hidden">
+              <div
+                class="h-full rounded-full bg-current transition-all duration-200"
+                :style="{ width: `${Math.max(4, getMediaProgress(msg.id) ?? 0)}%` }"
+              />
+            </div>
+          </div>
+
           <!-- File attachment -->
-          <div v-if="msg.kind === 'file' && msg.mediaDataUrl" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 flex items-center justify-between gap-3 min-w-[220px]">
+          <div v-else-if="msg.kind === 'file' && msg.mediaDataUrl" class="mb-1.5 p-3 rounded-xl bg-black/10 dark:bg-white/10 flex items-center justify-between gap-3 min-w-[220px]">
             <div class="flex items-center gap-2.5 min-w-0">
               <FileText class="w-6 h-6 shrink-0 accent-text" />
               <div class="min-w-0">
@@ -875,6 +947,26 @@ onUnmounted(() => {
             <span v-if="msg.voiceDurationSec" class="text-[10px] font-mono-num opacity-80 shrink-0">
               {{ formatDuration(msg.voiceDurationSec) }}
             </span>
+          </div>
+
+          <!-- Sender chunked upload progress indicator -->
+          <div
+            v-if="isMediaUploading(msg)"
+            class="mb-1.5 px-2.5 py-1.5 rounded-lg bg-black/15 dark:bg-white/10 space-y-1 min-w-[180px]"
+          >
+            <div class="flex items-center justify-between gap-2 text-[10px] font-bold opacity-95">
+              <span class="flex items-center gap-1.5">
+                <Loader2 class="w-3 h-3 animate-spin" />
+                <span>{{ lang === 'fa' ? 'در حال ارسال...' : 'Syncing...' }}</span>
+              </span>
+              <span class="font-mono-num">{{ getMediaProgress(msg.id) }}%</span>
+            </div>
+            <div class="w-full h-1 rounded-full bg-black/15 dark:bg-white/15 overflow-hidden">
+              <div
+                class="h-full rounded-full bg-current transition-all duration-200"
+                :style="{ width: `${Math.max(4, getMediaProgress(msg.id) || 0)}%` }"
+              />
+            </div>
           </div>
 
           <!-- Text -->
@@ -979,6 +1071,11 @@ onUnmounted(() => {
     </div>
 
     <!-- Reply & Error Banners -->
+    <div v-if="mediaError" class="relative z-20 px-4 py-2 bg-rose-500/10 text-rose-500 text-xs flex items-center justify-between gap-2">
+      <span>{{ mediaError }}</span>
+      <button type="button" @click="mediaError = ''" class="p-1 shrink-0"><X class="w-3.5 h-3.5" /></button>
+    </div>
+
     <div v-if="micError" class="relative z-20 px-4 py-2 bg-rose-500/10 text-rose-500 text-xs flex items-center justify-between">
       <span>{{ micError }}</span>
       <button type="button" @click="micError = ''" class="p-1"><X class="w-3.5 h-3.5" /></button>

@@ -36,6 +36,8 @@ export interface ChatMessage {
   kind: MessageKind;
   text: string;
   mediaDataUrl?: string;
+  chunked?: boolean;
+  chunkCount?: number;
   voiceDurationSec?: number;
   replyToId?: string;
   replyPreview?: string;
