@@ -250,7 +250,7 @@ async function handleSubmit() {
     </header>
 
     <!-- Main Split Hero + Auth Form -->
-    <main class="max-w-5xl w-full mx-auto my-auto py-8 sm:py-12 mb-16 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-center">
+    <main class="max-w-5xl w-full mx-auto my-auto py-8 sm:py-12 mb-28 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start lg:items-center">
       <!-- Left Editorial Showcase -->
       <section class="lg:col-span-6 space-y-5 text-center lg:text-start">
         <p class="text-xs font-semibold accent-text tracking-wide flex items-center justify-center lg:justify-start gap-1.5">
