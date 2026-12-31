@@ -50,6 +50,7 @@ import {
   DEFAULT_ADMIN_CONFIG,
   PUBLIC_ROOM_ID,
   SYSTEM_USER_ID,
+  type AccountSyncState,
   type AdminConfig,
   type ActiveCallState,
   type AuditEntry,
@@ -349,6 +350,131 @@ function canCommunicateWith(peerId: string): boolean {
   return getRelationStatus(peerId) === 'accepted';
 }
 
+const MY_DEVICE_ID = `dev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+const pendingHistoryMsgs = new Map<string, ChatMessage>();
+let lastSyncPushAt = 0;
+
+function publishMyAccountState(updatedAt = Date.now()) {
+  if (!currentUser.value) return;
+  const hasData =
+    Object.keys(relationsMap.value).length > 0 ||
+    pinnedChatIds.value.length > 0 ||
+    Object.keys(chatTimersMap.value).length > 0;
+  if (!hasData) return;
+  realtime.publishAccountState(currentUser.value.id, {
+    userId: currentUser.value.id,
+    relations: relationsMap.value,
+    pinnedChatIds: pinnedChatIds.value,
+    chatTimersMap: chatTimersMap.value,
+    updatedAt,
+  });
+}
+
+function replayPendingHistoryMsgs() {
+  if (!currentUser.value || pendingHistoryMsgs.size === 0) return;
+  const myId = currentUser.value.id;
+  for (const [id, msg] of Array.from(pendingHistoryMsgs.entries())) {
+    const peerId = msg.fromId === myId ? msg.toId : msg.fromId;
+    if (getRelationStatus(peerId) === 'blocked_by_me') {
+      pendingHistoryMsgs.delete(id);
+      continue;
+    }
+    const hasOutgoing = (chatsMap.value[peerId] || []).some((m) => m.fromId === myId);
+    if (canCommunicateWith(peerId) || hasOutgoing) {
+      pendingHistoryMsgs.delete(id);
+      if (!canCommunicateWith(peerId) && hasOutgoing) {
+        relationsMap.value = {
+          ...relationsMap.value,
+          [peerId]: {
+            peerId,
+            status: 'accepted',
+            updatedAt: msg.timestamp,
+            peerName: msg.senderName || directory.value[peerId]?.displayName,
+          },
+        };
+        persistRelations();
+      }
+      upsertHistoryMessage(msg, false);
+    }
+  }
+}
+
+function mergeRemoteAccountState(remote: AccountSyncState) {
+  if (!currentUser.value || !remote || remote.userId !== currentUser.value.id) return;
+  let relChanged = false;
+  const nextRels: Record<string, RelationRecord> = { ...relationsMap.value };
+  if (remote.relations && typeof remote.relations === 'object') {
+    for (const [peerId, rec] of Object.entries(remote.relations)) {
+      if (!peerId || !rec || !rec.status) continue;
+      const prev = nextRels[peerId];
+      if (!prev || (rec.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        if (!prev || prev.status !== rec.status || prev.updatedAt !== rec.updatedAt) {
+          nextRels[peerId] = rec;
+          relChanged = true;
+        }
+      }
+    }
+  }
+  if (relChanged) {
+    relationsMap.value = nextRels;
+    persistRelations();
+  }
+  if (Array.isArray(remote.pinnedChatIds) && remote.pinnedChatIds.length > 0) {
+    const mergedPins = Array.from(new Set([...pinnedChatIds.value, ...remote.pinnedChatIds]));
+    if (mergedPins.length !== pinnedChatIds.value.length) {
+      pinnedChatIds.value = mergedPins;
+      savePinnedChatsPersistent(currentUser.value.id, mergedPins);
+    }
+  }
+  if (remote.chatTimersMap && typeof remote.chatTimersMap === 'object') {
+    const nextTimers = { ...remote.chatTimersMap, ...chatTimersMap.value };
+    chatTimersMap.value = nextTimers;
+    saveChatTimersPersistent(currentUser.value.id, nextTimers);
+  }
+  replayPendingHistoryMsgs();
+}
+
+let didInitialBackfillForUser = '';
+
+async function pushLocalStateToOtherDevices(skipMediaIfLarge = false) {
+  if (!currentUser.value) return;
+  const now = Date.now();
+  if (now - lastSyncPushAt < 8000) return;
+  lastSyncPushAt = now;
+  const myId = currentUser.value.id;
+
+  publishMyAccountState(now);
+  await new Promise((r) => window.setTimeout(r, 150));
+
+  const entries = Object.entries(chatsMap.value);
+  const chunkJobs: Array<{ msgId: string; peerId: string; rawMedia: string }> = [];
+  for (const [peerId, list] of entries) {
+    if (!Array.isArray(list) || list.length === 0 || peerId === PUBLIC_ROOM_ID) continue;
+    const recent = list.slice(-40);
+    for (const m of recent) {
+      if (m.expiresAt && now >= m.expiresAt) continue;
+      const wireMsg = toWireMessage(m);
+      realtime.publishHistoryMessage(myId, wireMsg);
+      realtime.sendInboxPacket(myId, {
+        type: 'message',
+        message: wireMsg,
+      });
+      if (
+        m.mediaDataUrl &&
+        m.mediaDataUrl.length > CHUNK_THRESHOLD_CHARS &&
+        !m.mediaDataUrl.startsWith('blob:') &&
+        (!skipMediaIfLarge || m.mediaDataUrl.length <= 4_000_000)
+      ) {
+        chunkJobs.push({ msgId: m.id, peerId, rawMedia: m.mediaDataUrl });
+      }
+    }
+  }
+  // Gently push chunked media in background so other devices logged into same account get videos/files too
+  for (const job of chunkJobs.slice(-6)) {
+    await realtime.publishMediaChunks([myId], job.msgId, job.rawMedia);
+  }
+}
+
 function persistRelations() {
   if (!currentUser.value) return;
   saveRelationshipsPersistent(currentUser.value.id, relationsMap.value);
@@ -367,6 +493,8 @@ function setRelation(peerId: string, status: RelationStatus, timestamp = Date.no
     },
   };
   persistRelations();
+  publishMyAccountState(timestamp);
+  replayPendingHistoryMsgs();
 }
 
 function applyIncomingRelation(packet: RelationWirePacket) {
@@ -957,6 +1085,28 @@ function setupRealtime(userId: string) {
     onDirectorySynced() {
       directorySynced.value = true;
       retryAllPendingMessages();
+      if (currentUser.value) {
+        const myId = currentUser.value.id;
+        // Ask any other online device logged into this same account to push missing state/messages/media
+        realtime.sendInboxPacket(myId, {
+          type: 'sync_ping',
+          deviceId: MY_DEVICE_ID,
+          timestamp: Date.now(),
+        });
+        window.setTimeout(() => {
+          if (currentUser.value?.id !== myId) return;
+          replayPendingHistoryMsgs();
+          if (didInitialBackfillForUser !== myId) {
+            didInitialBackfillForUser = myId;
+            const hasLocalData =
+              Object.keys(relationsMap.value).length > 0 ||
+              Object.values(chatsMap.value).some((list) => Array.isArray(list) && list.length > 0);
+            if (hasLocalData) {
+              void pushLocalStateToOtherDevices(true);
+            }
+          }
+        }, 1600);
+      }
     },
     onUserDirectoryUpdate(profile) {
       mergeProfileIntoDirectory(profile);
@@ -1028,15 +1178,38 @@ function setupRealtime(userId: string) {
       };
     },
     onHistoryMessage(msg) {
-      if (currentUser.value && msg.fromId !== currentUser.value.id && !canCommunicateWith(msg.fromId)) {
-        return;
+      if (!currentUser.value || !msg || !msg.id) return;
+      const myId = currentUser.value.id;
+      if (msg.fromId !== myId) {
+        const rel = getRelationStatus(msg.fromId);
+        if (rel === 'blocked_by_me') return;
+        const hasOutgoing = (chatsMap.value[msg.fromId] || []).some((m) => m.fromId === myId);
+        if (!canCommunicateWith(msg.fromId) && !hasOutgoing) {
+          // Buffer instead of dropping: acct_state or outgoing history may arrive moments later!
+          pendingHistoryMsgs.set(msg.id, msg);
+          return;
+        }
+        if (!canCommunicateWith(msg.fromId) && hasOutgoing) {
+          relationsMap.value = {
+            ...relationsMap.value,
+            [msg.fromId]: {
+              peerId: msg.fromId,
+              status: 'accepted',
+              updatedAt: msg.timestamp,
+              peerName: msg.senderName || directory.value[msg.fromId]?.displayName,
+            },
+          };
+          persistRelations();
+        }
       }
       const isFreshIncoming =
-        !!currentUser.value &&
-        msg.fromId !== currentUser.value.id &&
+        msg.fromId !== myId &&
         Date.now() - msg.timestamp < 90_000;
       upsertHistoryMessage(msg, isFreshIncoming);
-      if (currentUser.value && msg.fromId !== currentUser.value.id) {
+      if (msg.fromId === myId && msg.toId !== myId) {
+        replayPendingHistoryMsgs();
+      }
+      if (msg.fromId !== myId) {
         const alreadySeen = (chatsMap.value[msg.fromId] || []).some(
           (m) => m.id === msg.id && m.status === 'seen'
         );
@@ -1127,8 +1300,17 @@ function setupRealtime(userId: string) {
     onRelationUpdate(packet) {
       applyIncomingRelation(packet);
     },
+    onAccountState(state) {
+      mergeRemoteAccountState(state);
+    },
     onInboxPacket(packet) {
       if (!currentUser.value) return;
+      if (packet.type === 'sync_ping') {
+        if (packet.deviceId && packet.deviceId !== MY_DEVICE_ID) {
+          void pushLocalStateToOtherDevices();
+        }
+        return;
+      }
       if (packet.type === 'relation') {
         applyIncomingRelation(packet.payload);
         return;
@@ -1285,6 +1467,9 @@ function handleLogout() {
   mediaProgressMap.value = {};
   mediaChunkBuffers.clear();
   pendingReassembledMedia.clear();
+  pendingHistoryMsgs.clear();
+  didInitialBackfillForUser = '';
+  lastSyncPushAt = 0;
   setupRealtime('');
 }
 
@@ -1460,8 +1645,12 @@ function sendChatMessage(
     ? { ...msg, mediaDataUrl: '', chunked: true, chunkCount, senderAvatar: undefined }
     : { ...msg, senderAvatar: undefined };
 
-  // Retained persistent cloud backup for sender (syncs to other browsers/devices on same account!)
+  // Retained persistent cloud backup + live same-account mirror for sender's other phones/browsers
   realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
+  realtime.sendInboxPacket(currentUser.value.id, {
+    type: 'message',
+    message: wireMsg,
+  });
 
   if (!isSelf) {
     // Instant delivery + retained persistent cloud backup for recipient
@@ -1516,6 +1705,13 @@ function handleReaction(messageId: string, emoji: string) {
   };
   persistChats();
   realtime.publishHistoryReaction(currentUser.value.id, messageId, currentUser.value.id, emoji);
+  realtime.sendInboxPacket(currentUser.value.id, {
+    type: 'reaction',
+    messageId,
+    fromId: currentUser.value.id,
+    toId: peerId,
+    emoji,
+  });
 
   if (peerId !== currentUser.value.id) {
     realtime.publishHistoryReaction(peerId, messageId, currentUser.value.id, emoji);
@@ -1550,6 +1746,14 @@ function handleEditMessage(messageId: string, newText: string) {
 
   const wireMsg = toWireMessage(updated);
   realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
+  realtime.sendInboxPacket(currentUser.value.id, {
+    type: 'edit',
+    messageId,
+    fromId: currentUser.value.id,
+    toId: peerId,
+    text: trimmed,
+    editedAt,
+  });
   if (peerId !== currentUser.value.id && canCommunicateWith(peerId)) {
     realtime.publishHistoryMessage(peerId, wireMsg);
     realtime.sendInboxPacket(peerId, {
@@ -1574,6 +1778,12 @@ function handleDeleteMessage(messageId: string) {
   };
   persistChats();
   realtime.deleteHistoryMessage(currentUser.value.id, messageId, target?.chunkCount || 0);
+  realtime.sendInboxPacket(currentUser.value.id, {
+    type: 'delete',
+    messageId,
+    fromId: currentUser.value.id,
+    toId: peerId,
+  });
   // If deleting own message in a DM, delete it for the recipient too
   if (target && target.fromId === currentUser.value.id && peerId !== currentUser.value.id) {
     realtime.deleteHistoryMessage(peerId, messageId, target?.chunkCount || 0);
@@ -1593,6 +1803,7 @@ function togglePinChat(peerId: string) {
   else set.add(peerId);
   pinnedChatIds.value = Array.from(set);
   savePinnedChatsPersistent(currentUser.value.id, pinnedChatIds.value);
+  publishMyAccountState();
 }
 
 function togglePinMessage(messageId: string) {
@@ -1612,6 +1823,13 @@ function togglePinMessage(messageId: string) {
 
   const wireMsg = toWireMessage(updated);
   realtime.publishHistoryMessage(currentUser.value.id, wireMsg);
+  realtime.sendInboxPacket(currentUser.value.id, {
+    type: 'pin',
+    messageId,
+    fromId: currentUser.value.id,
+    toId: peerId,
+    pinned: nextPinned,
+  });
   if (peerId !== currentUser.value.id) {
     realtime.publishHistoryMessage(peerId, wireMsg);
     realtime.sendInboxPacket(peerId, {
@@ -1631,6 +1849,7 @@ function setChatTimer(peerId: string, ttlSec: number) {
   else delete next[peerId];
   chatTimersMap.value = next;
   saveChatTimersPersistent(currentUser.value.id, next);
+  publishMyAccountState();
 }
 
 function purgeExpiredMessages() {

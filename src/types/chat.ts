@@ -189,7 +189,20 @@ export type InboxWirePacket =
       fromId: string;
       toId: string;
       pinned: boolean;
+    }
+  | {
+      type: 'sync_ping';
+      deviceId: string;
+      timestamp: number;
     };
+
+export interface AccountSyncState {
+  userId: string;
+  relations: Record<string, RelationRecord>;
+  pinnedChatIds: string[];
+  chatTimersMap: Record<string, number>;
+  updatedAt: number;
+}
 
 export const SYSTEM_USER_ID = '__system__';
 

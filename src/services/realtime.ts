@@ -1,5 +1,6 @@
 import mqtt, { type MqttClient } from 'mqtt';
 import type {
+  AccountSyncState,
   AdminConfig,
   AuditEntry,
   ChatMessage,
@@ -38,6 +39,7 @@ export interface RealtimeListeners {
   onHistoryReaction?: (data: { messageId: string; fromId: string; emoji: string }) => void;
   onSeenCursor?: (data: { peerId: string; seenUpTo: number }) => void;
   onRelationUpdate?: (packet: RelationWirePacket) => void;
+  onAccountState?: (state: AccountSyncState) => void;
   onRTCSignal?: (signal: RTCSignalPacket) => void;
   onAuditEntry?: (entry: AuditEntry) => void;
   onAuditDelete?: (eventId: string) => void;
@@ -246,6 +248,7 @@ export class ChatKingRealtime {
         client.subscribe(`${NAMESPACE}/hreact/${this.currentUserId}/+`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/seen/${this.currentUserId}/+`, { qos: 1 });
         client.subscribe(`${NAMESPACE}/rel/${this.currentUserId}/+`, { qos: 1 });
+        client.subscribe(`${NAMESPACE}/acct_state/${this.currentUserId}`, { qos: 1 });
 
         // Immediately sync own profile & live presence onto this broker so all peers match
         if (this.currentProfile) {
@@ -378,6 +381,10 @@ export class ChatKingRealtime {
       } else if (topic.startsWith(`${NAMESPACE}/rel/${this.currentUserId}/`)) {
         if (data && data.fromId && data.status) {
           this.listeners.onRelationUpdate?.(data as RelationWirePacket);
+        }
+      } else if (topic === `${NAMESPACE}/acct_state/${this.currentUserId}`) {
+        if (data && data.userId === this.currentUserId) {
+          this.listeners.onAccountState?.(data as AccountSyncState);
         }
       } else if (topic === `${NAMESPACE}/admin_config_v1`) {
         if (data && typeof data === 'object') this.listeners.onAdminConfig?.(data as AdminConfig);
@@ -655,6 +662,11 @@ export class ChatKingRealtime {
     if (!this.currentUserId || !targetUserId) return;
     this.publish(`${NAMESPACE}/rel/${targetUserId}/${this.currentUserId}`, packet, true);
     this.sendInboxPacket(targetUserId, { type: 'relation', payload: packet });
+  }
+
+  public publishAccountState(ownerUserId: string, state: AccountSyncState) {
+    if (!ownerUserId) return;
+    this.publish(`${NAMESPACE}/acct_state/${ownerUserId}`, state, true);
   }
 
   public sendInboxPacket(targetUserId: string, packet: InboxWirePacket) {
