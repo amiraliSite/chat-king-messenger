@@ -925,8 +925,38 @@ function applyRemoteWallpaperState(incoming: WallpaperSyncState) {
   saveWallpaperMeta(currentUser.value.id, incoming.updatedAt, '', 0);
 }
 
+let lastIdentitySyncAt = 0;
+
+function syncOwnIdentityAndPendingRelations(force = false) {
+  if (!currentUser.value) return;
+  const now = Date.now();
+  if (!force && now - lastIdentitySyncAt < 25_000) return;
+  lastIdentitySyncAt = now;
+  const me = currentUser.value;
+  realtime.setCurrentProfile(me);
+  realtime.publishUserProfile(me);
+  for (const rel of Object.values(relationsMap.value)) {
+    if (!rel || !rel.peerId || rel.peerId === me.id || rel.peerId === PUBLIC_ROOM_ID) continue;
+    if (rel.status === 'pending_out') {
+      realtime.publishRelation(
+        rel.peerId,
+        {
+          fromId: me.id,
+          toId: rel.peerId,
+          status: 'pending',
+          fromName: me.displayName,
+          timestamp: rel.updatedAt || now,
+        },
+        true
+      );
+    }
+  }
+}
+
 function handleForegroundVisibility() {
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+  realtime.refreshDirectoryAndRelations();
+  syncOwnIdentityAndPendingRelations();
   if (activeTab.value === 'chats' && activePeerId.value && activePeerId.value !== PUBLIC_ROOM_ID) {
     markConversationSeen(activePeerId.value);
     requestMissingMedia(activePeerId.value);
@@ -1795,6 +1825,7 @@ function setupRealtime(userId: string) {
       retryAllPendingMessages();
       if (currentUser.value) {
         const myId = currentUser.value.id;
+        syncOwnIdentityAndPendingRelations(true);
         // Ask any other online device logged into this same account to push missing state/messages/media
         realtime.sendInboxPacket(myId, {
           type: 'sync_ping',
@@ -2258,6 +2289,7 @@ function handleLogout() {
   }
   didInitialBackfillForUser = '';
   lastSyncPushAt = 0;
+  lastIdentitySyncAt = 0;
   setupRealtime('');
 }
 
@@ -3420,6 +3452,7 @@ onUnmounted(() => {
             @accept-request="acceptChatRequest"
             @reject-block="rejectAndBlockUser"
             @unblock="unblockUser"
+            @refresh-directory="() => { realtime.refreshDirectoryAndRelations(); syncOwnIdentityAndPendingRelations(true); }"
           />
 
           <SettingsPane

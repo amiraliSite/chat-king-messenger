@@ -73,6 +73,7 @@ export class ChatKingRealtime {
   private syncTimer: number | null = null;
   private listeners: RealtimeListeners = {};
   private outboxQueue: Array<{ topic: string; payload: string; retain?: boolean }> = [];
+  private pendingDurableRetains = new Map<string, string>();
   private disposed = false;
   private auditSubscribed = false;
   private syncWaiters: Array<() => void> = [];
@@ -174,7 +175,9 @@ export class ChatKingRealtime {
   }
 
   public connect(userId: string, mode: RelayMode = 'cloud', customUrl = '', includeAudit = false) {
+    const userChanged = this.currentUserId !== userId;
     this.disconnect();
+    if (userChanged) this.pendingDurableRetains.clear();
     this.disposed = false;
     this.currentUserId = userId;
     this.mode = mode;
@@ -272,6 +275,9 @@ export class ChatKingRealtime {
       }
 
       this.flushQueueToSlot(slot);
+      if (slot.url.includes('hivemq')) {
+        this.flushDurableRetainsToSlot(slot);
+      }
 
       if (this.syncTimer) window.clearTimeout(this.syncTimer);
       this.syncTimer = window.setTimeout(() => this.resolveSyncWaiters(), 700);
@@ -487,12 +493,29 @@ export class ChatKingRealtime {
       return;
     }
 
+    const isCloud = this.mode === 'cloud';
+    const hiveSlot = isCloud ? this.brokers.find((b) => b.url.includes('hivemq')) : undefined;
+    const hiveConnected = !!(hiveSlot && hiveSlot.connected && hiveSlot.client?.connected);
+
+    // EMQX public broker drops retained messages; always buffer retained writes until HiveMQ connects
+    if (isCloud && retain && !hiveConnected) {
+      if (this.pendingDurableRetains.size >= 300 && !this.pendingDurableRetains.has(topic)) {
+        const oldestKey = this.pendingDurableRetains.keys().next().value;
+        if (oldestKey) this.pendingDurableRetains.delete(oldestKey);
+      }
+      this.pendingDurableRetains.set(topic, payload);
+    }
+
     let sentToAny = false;
     for (const slot of this.brokers) {
       if (slot.connected && slot.client?.connected) {
+        const isHive = slot.url.includes('hivemq');
         try {
           slot.client.publish(topic, payload, { qos, retain }, (err) => {
             if (err && !this.disposed) {
+              if (retain && isHive) {
+                this.pendingDurableRetains.set(topic, payload);
+              }
               // Retry failed publish on the next tick via any healthy sibling broker
               const alt = this.brokers.find((b) => b !== slot && b.connected && b.client?.connected);
               if (alt?.client) {
@@ -502,12 +525,49 @@ export class ChatKingRealtime {
           });
           sentToAny = true;
         } catch {
+          if (retain && isHive) {
+            this.pendingDurableRetains.set(topic, payload);
+          }
           // try sibling broker
         }
       }
     }
-    if (!sentToAny) {
+    if (!sentToAny && !(isCloud && retain)) {
       this.outboxQueue.push({ topic, payload, retain });
+    }
+  }
+
+  private flushDurableRetainsToSlot(slot: BrokerSlot) {
+    if (!this.pendingDurableRetains.size || !slot.client?.connected) return;
+    const entries = Array.from(this.pendingDurableRetains.entries());
+    for (const [topic, payload] of entries) {
+      try {
+        slot.client.publish(topic, payload, { qos: 1, retain: true }, (err) => {
+          if (!err && this.pendingDurableRetains.get(topic) === payload) {
+            this.pendingDurableRetains.delete(topic);
+          }
+        });
+      } catch {
+        // leave in pendingDurableRetains for next reconnect
+      }
+    }
+  }
+
+  public refreshDirectoryAndRelations() {
+    if (this.mode !== 'cloud') return;
+    for (const slot of this.brokers) {
+      if (!slot.connected || !slot.client?.connected) continue;
+      try {
+        slot.client.subscribe(`${NAMESPACE}/users/+`, { qos: 1 });
+        slot.client.subscribe(`${NAMESPACE}/presence/+`, { qos: 0 });
+        if (this.currentUserId) {
+          slot.client.subscribe(`${NAMESPACE}/rel/${this.currentUserId}/+`, { qos: 1 });
+          slot.client.subscribe(`${NAMESPACE}/acct_state/${this.currentUserId}`, { qos: 1 });
+          slot.client.subscribe(`${NAMESPACE}/history/${this.currentUserId}/+`, { qos: 1 });
+        }
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -745,10 +805,13 @@ export class ChatKingRealtime {
     );
   }
 
-  public publishRelation(targetUserId: string, packet: RelationWirePacket) {
+  public publishRelation(targetUserId: string, packet: RelationWirePacket, retainedOnly = false) {
     if (!this.currentUserId || !targetUserId) return;
-    this.publish(`${NAMESPACE}/rel/${targetUserId}/${this.currentUserId}`, packet, true);
-    this.sendInboxPacket(targetUserId, { type: 'relation', payload: packet });
+    this.publish(`${NAMESPACE}/rel/${targetUserId}/${this.currentUserId}`, packet, true, 1);
+    if (!retainedOnly) {
+      // Deliver relation requests/accepts/blocks at QoS 1 so online peers never drop them
+      this.publish(`${NAMESPACE}/inbox/${targetUserId}`, { type: 'relation', payload: packet }, false, 1);
+    }
   }
 
   public publishAccountState(ownerUserId: string, state: AccountSyncState) {

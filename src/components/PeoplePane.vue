@@ -41,6 +41,7 @@ const emit = defineEmits<{
   (e: 'accept-request', peerId: string): void;
   (e: 'reject-block', peerId: string): void;
   (e: 'unblock', peerId: string): void;
+  (e: 'refresh-directory'): void;
 }>();
 
 const t = computed(() => COPY[props.lang]);
@@ -63,17 +64,35 @@ function getAvatar(peerId: string): string {
   return props.directory[peerId]?.avatarDataUrl || '';
 }
 
+function cleanSearchText(raw: string): string {
+  return raw
+    .replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, '')
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .trim()
+    .toLowerCase();
+}
+
+const cleanSearchId = computed(() =>
+  normalizeUserId(searchQuery.value.replace(/[\u200b-\u200f\u202a-\u202e\ufeff]/g, ''))
+);
+
+const canSendDirectById = computed(() => {
+  const clean = cleanSearchId.value;
+  if (clean.length < 3 || clean === props.currentUser.id) return false;
+  return /^[a-z0-9_.-]{3,32}$/.test(clean) && !props.directory[clean];
+});
+
 const searchResults = computed(() => {
-  const raw = searchQuery.value.trim();
+  const raw = cleanSearchText(searchQuery.value);
   if (raw.length < 2) return [];
-  const lower = raw.toLowerCase();
-  const cleanId = normalizeUserId(raw);
+  const cleanId = cleanSearchId.value;
   return Object.values(props.directory)
     .filter((u) => u.id !== props.currentUser.id)
     .filter(
       (u) =>
-        u.displayName.toLowerCase().includes(lower) ||
-        (cleanId.length >= 2 && u.id.includes(cleanId))
+        cleanSearchText(u.displayName || '').includes(raw) ||
+        (cleanId.length >= 2 && u.id.toLowerCase().includes(cleanId))
     )
     .slice(0, 20);
 });
@@ -108,15 +127,16 @@ const blockedUsers = computed(() =>
 );
 
 function submitSearch() {
-  const clean = normalizeUserId(searchQuery.value);
+  const clean = cleanSearchId.value;
   submittedIdNotice.value = '';
+  emit('refresh-directory');
   if (clean.length < 3 || clean === props.currentUser.id) return;
   const exact = props.directory[clean];
   if (exact) {
     return;
   }
-  // If typed a full valid @id not yet cached in directory, allow opening/requesting it directly
-  if (/^[a-z0-9_]{3,24}$/.test(clean)) {
+  // If typed a full valid @id (including . and -) not yet cached in directory, allow opening/requesting it directly
+  if (/^[a-z0-9_.-]{3,32}$/.test(clean)) {
     emit('chat-peer', clean);
     searchQuery.value = '';
   } else {
@@ -177,9 +197,30 @@ function submitSearch() {
 
         <!-- Search Results (ONLY shown after typing >= 2 chars) -->
         <div v-else class="space-y-2 pt-1">
-          <p v-if="searchResults.length === 0" class="text-xs text-slate-500 text-center py-4">
-            {{ submittedIdNotice || t.contactsNoMatch }}
-          </p>
+          <div v-if="searchResults.length === 0" class="rounded-2xl bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200/70 dark:border-slate-800 p-3.5 text-center space-y-2.5">
+            <p class="text-xs text-slate-500 dark:text-slate-400">
+              {{ submittedIdNotice || t.contactsNoMatch }}
+            </p>
+            <div class="flex flex-wrap items-center justify-center gap-2">
+              <button
+                v-if="canSendDirectById"
+                type="button"
+                @click="emit('send-request', cleanSearchId); searchQuery = ''"
+                class="min-h-[38px] px-4 rounded-xl accent-bg text-xs font-bold inline-flex items-center gap-1.5 hover:opacity-95"
+              >
+                <UserPlus class="w-3.5 h-3.5" />
+                <span>{{ lang === 'fa' ? `ارسال درخواست به @${cleanSearchId}` : `Send request to @${cleanSearchId}` }}</span>
+              </button>
+              <button
+                type="button"
+                @click="emit('refresh-directory')"
+                class="min-h-[38px] px-3.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-bold inline-flex items-center gap-1.5 hover:opacity-90"
+              >
+                <Search class="w-3.5 h-3.5" />
+                <span>{{ lang === 'fa' ? 'بروزرسانی لیست' : 'Refresh directory' }}</span>
+              </button>
+            </div>
+          </div>
 
           <div
             v-for="user in searchResults"
